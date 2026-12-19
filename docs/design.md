@@ -7,7 +7,7 @@
 
 The website becomes two cooperating parts:
 
-- **The backend** (FastAPI, Python) owns content and data. It resolves URLs, enforces access, reads each page's markdown and metadata, and fills an HTML template with them. It never converts markdown to HTML.
+- **The backend** (FastAPI, Python) owns content and data. It resolves URLs, authorises actions, reads each page's markdown and metadata, and fills an HTML template with them. It never converts markdown to HTML.
 - **The frontend** (this repository: TypeScript, Preact, Vite) owns presentation. It provides that HTML template, the stylesheets and a small script that renders the markdown in the browser and adds the interactive features.
 
 Every page is a real document with a clean URL. Each page response already contains the site's frame (header, navigation, language switch, footer), the page's metadata (for link previews and search engines) and its markdown (for the script, for clients that do not run JavaScript, and for agents). The article and the interactive features (comments, live updates, the writer mode, search) live in a client-side component mounted on the page: an "island".
@@ -63,22 +63,32 @@ deployment unit "website"
 
 ### 3.3 Releases and rollouts
 
-Static file names are hashed, so a page always asks for the exact files of the build that produced it. Two situations could otherwise make a page ask for files that no longer exist:
+Static file names are hashed, so a page always asks for the exact files of the build that produced it. Two situations can make a page ask for files its unit does not have:
 
-- **During a rollout**, a page served by an old unit may fetch its files from a new unit.
+- **During a rollout (version skew)**, the old and the new unit both serve traffic for a few seconds. A page from one release can request its files from a unit of the other release and receive `404`. A page opened before a release can also request a lazily loaded file after the old unit is gone. Draining and surge settings shorten the window but cannot close it: a rollout that adds the new unit before removing the old one has two healthy units by design.
 - **After a release**, a browser revalidating a cached page could keep it if the server answered `304 Not Modified` for unchanged markdown.
 
-Rules that close both:
+Rules:
 
-1. **Each frontend image also contains the static files of the previous release.** The build copies them from the previous image. A page from release N−1 therefore finds its files on a unit running release N.
+1. **The browser recovers from skew** (section 7.1): a small inline script reloads the page until the page and its files match, and falls back to the markdown if they never do.
 2. **The `ETag` of a page covers everything that shapes it**: the representation (HTML or markdown), the markdown, the template's hash and the backend version. A release changes every `ETag`, so browsers fetch the new page.
 3. **Rollouts add the new unit before removing the old one**, and the new unit receives traffic only once ready (section 6.1).
 
-### 3.4 Page request
+**Later, an additive technique: a shared asset store.** Once media move to object storage (section 13), CI also uploads each release's static files to an append-only bucket, before the deployment changes. The frontend container serves its own files first and falls back to the bucket for files of other releases, on the same origin, so the security policy is unchanged. A page then finds its files on any unit, and clients skip the reload. Serving local files first also keeps the bucket's expiry rule from affecting files the current release still uses. The recovery script stays.
+
+### 3.4 Content source
+
+The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.alternates`, `sitemap.xml` and `/api/search` use only this interface.
+
+- **Today:** the markdown files, indexed in memory when content is loaded.
+- **Later:** the database. Replacing the source changes no URL, response or template variable.
+- **`sitemap.xml`** is generated from the interface, kept in memory, rebuilt when content changes, and served with an `ETag`. `lastmod` comes from each page's `updated` value, never from the current date.
+
+### 3.5 Page request
 
 ```
 browser ──GET /en/blog/post──▶ reverse proxy ──▶ backend
-                                                 1. resolve path, check access
+                                                 1. resolve path
                                                  2. read markdown + front matter
                                                  3. render template with data
 browser ◀──── HTML: frame, <head> metadata, <noscript> markdown ────┘
@@ -109,13 +119,12 @@ browser: island reads the markdown from <noscript>, renders the article into #ap
 
 | Case | Status | Template data |
 |---|---|---|
-| Page found, access allowed | `200` | Full page |
+| Page found | `200` | Full page |
 | Path without language | `307` | n/a |
-| Page missing, translation visible to this reader | `404` | `page.kind = "not_found"`, with a link to the translation |
+| Page missing, translation exists | `404` | `page.kind = "not_found"`, with a link to the translation |
 | Page missing | `404` | `page.kind = "not_found"` |
-| Private page, reader not authorised | `404` | Identical to a missing page |
 
-- A private page is indistinguishable from a missing one: same status, same body, same headers, and the backend performs the same lookups on both paths. Its existence, title and description are not disclosed. The current backend answers `403` for non-public pages; that becomes `404`.
+- Every page is public. Whether unpublished content (drafts) will exist is open (section 17); if it does, it answers `404` exactly like a missing page and is left out of every listing.
 - The `404` responses render the same template, so they show the site's frame in the right language. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
 
 ### 5.2 Content negotiation
@@ -130,7 +139,7 @@ X-Robots-Tag: noindex
 Link: <https://example.com/en/blog/post>; rel="canonical"
 ```
 
-- A missing or unauthorised page returns `404` with a short plain-text body, whatever the representation.
+- A missing page returns `404` with a short plain-text body, whatever the representation.
 - The HTML response also carries `Vary: Accept`. Each representation has its own `ETag`.
 - Coding agents request markdown first. Browsers, and the chat assistants tested, request HTML.
 
@@ -138,12 +147,11 @@ Link: <https://example.com/en/blog/post>; rel="canonical"
 
 | Response | `Cache-Control` | Other |
 |---|---|---|
-| Public page, `200` or `404` (HTML or markdown) | `no-cache`, revalidated with the `ETag` of section 3.3 | `Vary: Accept`, `Content-Language` |
-| Page served to a signed-in user (later) | `private, no-store` | |
+| Page, `200` or `404` (HTML or markdown) | `no-cache`, revalidated with the `ETag` of section 3.3 | `Vary: Accept`, `Content-Language` |
 | `/static/…` | `public, max-age=31536000, immutable` | Served by the frontend container |
 | Redirect without language | `no-cache` | `Vary: Accept-Language` |
 
-All responses: `X-Content-Type-Options: nosniff` and the Content Security Policy of section 9.2.
+All responses: `X-Content-Type-Options: nosniff` and the header policy of section 9.2. HTML pages also carry the page policy, written into the template by the build (section 9.2).
 
 ## 6. The template contract
 
@@ -193,7 +201,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.path` | string | Path without language, e.g. `blog/post` |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
 | `page.default_url` | string | The URL without language (`https://example.com/blog/post`), used for `hreflang="x-default"`: it redirects by language |
-| `page.alternates` | list of `{lang, url}` | Every language in which the page exists **and is visible to this reader**, itself included |
+| `page.alternates` | list of `{lang, url}` | Every language in which the page exists, itself included |
 | `page.type` | string | From front matter (`blog`, ...); `website` when absent. The template maps it to `og:type` (`article` or `website`) |
 | `page.title` | string | From front matter. For `not_found`, empty: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
@@ -201,7 +209,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.markdown` | string | The page body, without front matter. Empty for `not_found` |
-| `page.translation_url` | string or `None` | For `not_found`: the page in the other language, if it exists **and is visible to this reader** |
+| `page.translation_url` | string or `None` | For `not_found`: the page in the other language, if it exists |
 
 Rules:
 
@@ -211,7 +219,7 @@ Rules:
 
 ### 6.3 Front matter
 
-Current fields are `type`, `scope` and `title`. Version 1.0 adds optional fields:
+Current fields are `type`, `scope` and `title`. Every page is public; `scope` stays as it is until drafts are decided (section 17). Version 1.0 adds optional fields:
 
 ```yaml
 ---
@@ -237,6 +245,9 @@ The backend resolves `image` to an absolute URL and supplies its dimensions and 
 <html lang="{{ page.lang }}">
 <head>
   <meta charset="utf-8">
+  {# The build writes the page policy and the recovery script here (sections 7.1 and 9.2). #}
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-…'; …">
+  <script>{% raw %}/* recovery script, minified, inserted by the build */{% endraw %}</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   {% if page.kind == "page" %}
   <title>{{ page.title }} · {{ site.name }}</title>
@@ -295,13 +306,31 @@ The page's markdown is embedded in a `<noscript>` element, HTML-escaped by autoe
 - **Agents and crawlers that do not run JavaScript** read it as page content, along with the frame's real links. In a live test (December 2026), ChatGPT's fetcher read `<noscript>` content and did not run JavaScript, claude.ai's browser rendered the page like a human, and a coding agent requested `text/markdown` (section 5.2). The HTML specification defines `<noscript>` for exactly this case.
 - `<noscript>` is ignored by assistive technology when scripting is on, so screen readers read the article once.
 
-**When scripting is on but the island fails** (a blocked asset, a policy violation, a renderer error, a very old browser), `<noscript>` is not shown either. To avoid an empty page:
+**When scripting is on but the island fails**, `<noscript>` is not shown either. To avoid an empty page:
 
-- the island wraps rendering in an error handler that shows the decoded markdown in a `<pre>` inside `#app` on failure;
+- if the island's files fail to load (version skew, a blocked file), the recovery script of section 7.1 reloads the page, then shows the markdown;
+- if the island loads but rendering fails (a renderer error, a very old browser), the island's error handler shows the decoded markdown in a `<pre>` inside `#app`;
 - `#app` keeps a minimum height, and the frame is plain HTML, so the page is never blank;
-- section 14 tests this case.
+- section 14 tests these cases.
 
-Alternatives considered and rejected: visually hidden (`sr-only`) containers, which make screen readers read the article twice and misuse that pattern; `<template>` and `<script type="application/json">`, which most text extractors ignore; an API call on load, which delays the content.
+The worst case for a reader with JavaScript is therefore the raw markdown inside the normal frame, never an empty article.
+
+### 7.1 Recovery from skew and asset failures
+
+A constant inline script (under 1 KB) sits at the top of `<head>`, before any other script or stylesheet. Its source lives in this repository; the build minifies it and writes it into the template, inside `{% raw %}`, so Jinja never alters it.
+
+- **Detection:** a capture-phase `error` listener on `window` catches failed loads of `<script>` and `<link>` elements whose URL is under `/static/`. This covers the entry script, its static imports at any depth, preloads and stylesheets. Failures elsewhere are ignored.
+- **Retry:** the first failure reloads the page immediately. Further failures reload after 0.5 s, 1 s, 2 s and so on, until 5 s have passed since the first failure. Each reload is a new request, so it reaches whichever unit answers; once the old unit is gone, the page and its files match.
+- **Last resort:** when the 5 s are spent, the script stops reloading and shows the decoded markdown from `<noscript>` in a `<pre>` inside `#app`. A failure that lasts that long is a broken or blocked file, not skew.
+- **State:** the time of the first failure and the attempt count are kept in `sessionStorage`, per tab. A new cycle starts only once the previous one is over 30 s old, so a permanently broken file cannot cause a reload loop. Without `sessionStorage`, the script skips the retries and shows the markdown at once.
+- **Lazily loaded files:** a failed dynamic `import()` fires no element event. The island listens for Vite's `vite:preloadError` event (fired for failed dynamic imports and their stylesheets) and applies the same schedule and state; when it gives up, the feature degrades (for example, math stays as source).
+- **Security:** the script is allowed by its hash only (section 9.2). No other inline script runs.
+
+The detection, hash and loop-guard behaviour was verified in Chromium, Firefox and WebKit in December 2026, with a 404 on the entry script and on a static import, a wrong MIME type, and the production policy plus the hash.
+
+Alternatives considered: pinning a visitor to one release (needs a version-aware router, and does not cover pages opened before a release); copying the previous release's files into each image (an old unit cannot hold the files of a later release); tuning draining and surge (shortens the window only).
+
+Alternatives considered and rejected for the markdown container: visually hidden (`sr-only`) containers, which make screen readers read the article twice and misuse that pattern; `<template>` and `<script type="application/json">`, which most text extractors ignore; an API call on load, which delays the content.
 
 ## 8. The frontend
 
@@ -380,9 +409,13 @@ CI fails when the initial JavaScript of a page exceeds **30 KB gzipped** (exclud
 
 ### 9.2 Content Security Policy
 
+The policy has two parts, because a policy delivered in a `<meta>` element cannot set `frame-ancestors`.
+
+**Page policy:** written by the frontend build into the template, as the first element after `<meta charset>`. The build computes the hash of the recovery script (section 7.1) from the exact text it inserts, so the two cannot drift:
+
 ```
 default-src 'self';
-script-src 'self';
+script-src 'self' 'sha256-<hash of the recovery script>';
 style-src-elem 'self';
 style-src-attr 'unsafe-inline';
 img-src 'self' data:;
@@ -390,16 +423,24 @@ font-src 'self';
 connect-src 'self';
 form-action 'self';
 object-src 'none';
-base-uri 'none';
+base-uri 'none'
+```
+
+**Header policy:** sent by the backend and the frontend container on every response:
+
+```
 frame-ancestors 'none'
 ```
+
+A browser enforces every policy it receives, so the header contains **only** `frame-ancestors`. Adding `script-src` or `default-src` to it would block the recovery script despite its hash. A test enforces this.
 
 - **Style attributes** (`style-src-attr 'unsafe-inline'`): KaTeX output and existing raw HTML in the contents use `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
 - **Images:** the site and, once media move, the object storage origin. No arbitrary `https:` origins, so raw HTML cannot load third-party tracking images.
 - **Fonts:** Vite's `assetsInlineLimit` is set to `0`, so no asset becomes a `data:` URL.
-- **Speculation rules** come from a response header, so no inline-script exception is needed. JSON-LD and `<noscript>` are never executed.
+- **Inline scripts:** only the recovery script, by its hash. `'unsafe-hashes'` and `'strict-dynamic'` are not used (`'strict-dynamic'` would disable `'self'`).
+- **Speculation rules** come from a response header, so no further inline-script exception is needed. JSON-LD and `<noscript>` are never executed.
 - **Development:** the Vite development server needs a relaxed policy; it applies only there.
-- **The frontend container** sends the same policy and headers on its responses.
+- **Responses that are not HTML pages** (static files, markdown, the API) carry the header policy only.
 
 ### 9.3 Rendered HTML
 
@@ -411,13 +452,10 @@ The rendered markdown may contain raw HTML from the author, so it is sanitised i
 
 Today the only authors are trusted, but collaborative editing will add others, and sanitising from the start avoids a later gap.
 
-### 9.4 Private pages (later)
+### 9.4 Access control (later)
 
-- Access control is enforced by the backend on every page and API request, with an OpenID Connect session.
-- Private pages are never protected by a redirect to a sign-in page at the proxy, because link-preview fetchers and search engines would then index the sign-in page.
-- Unauthorised requests receive the `404` page (section 5.1). The sign-in flow starts from an action in the island.
-- Everything that lists pages applies the same visibility rule: `page.alternates`, `page.translation_url`, `sitemap.xml` and `/api/search`.
-- **Known gap:** media under `/assets/` are public today, including those referenced by private pages. This lasts until media move to object storage (section 13).
+- Reading is public. Access control covers actions (writing, deleting), enforced by the backend on API requests with an OpenID Connect session. The sign-in flow starts from an action in the island.
+- Pages are never placed behind a redirect to a sign-in page at the proxy, because link-preview fetchers and search engines would then index the sign-in page.
 
 ## 10. API
 
@@ -425,7 +463,7 @@ Version 1 is small; it grows with the features.
 
 | Endpoint | Purpose | Notes |
 |---|---|---|
-| `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration, filtered by the reader's access) |
+| `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
 
 Later: comments, sessions, live updates and collaborative editing (WebSocket). The API is covered by the contract version (section 6.1): a breaking change to it is a major contract change.
 
@@ -443,33 +481,34 @@ Requirements the template and the backend meet together:
 
 - **Tags:**
   - `<title>`, meta description, canonical;
-  - `hreflang` for every visible language plus `x-default`;
+  - `hreflang` for every language of the page plus `x-default`;
   - Open Graph: `og:type`, `og:title`, `og:description`, `og:url`, `og:site_name`, `og:locale` (`en_CA`, `fr_CA`), `og:locale:alternate`, and `og:image` with `:width`, `:height`, `:alt`, `:type`;
   - `twitter:card` (`summary_large_image`);
   - JSON-LD `BlogPosting` for articles only, with headline, dates, author and image.
 - **Attribute syntax:** double quotes, `property="og:…"`. Metadata sits early in `<head>`.
 - **Preview images:** 1200×630, PNG or JPEG, under 300 KB, absolute HTTPS URL, a new URL when the image changes (fetchers cache by URL). No SVG.
-- **`sitemap.xml`:** lists public pages in both languages with their alternates.
+- **`sitemap.xml`:** lists every page in both languages with its alternates and `lastmod` (section 3.4). `robots.txt` points to it.
 
 ## 13. Media
 
 Content media move to object storage later.
 
 - **Public media** keep stable URLs, because preview fetchers cache images by URL.
-- **Private media** are served through a short-lived presigned URL: the backend checks access, then redirects to it. The backend never streams large files.
+- **Static files** of past releases can share the same storage (section 3.3).
 
 ## 14. Testing
 
 | Test | Checks |
 |---|---|
-| Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup |
+| Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup. The hash in the page policy matches the inline script in the rendered output |
 | Markup | Rendered fixtures pass an HTML validator |
 | Size budget | Section 8.6 |
 | Renderer parity | The corpus of current pages (section 8.3) |
 | Browser smoke test | A fixture page, served with the production headers and policy, loads in a headless browser, renders the markdown, scrolls to a fragment, and logs no console errors or policy violations |
 | No JavaScript | The same page with scripting disabled shows the frame and the markdown with its line breaks |
-| Island failure | With the script blocked and with a renderer error, the markdown is still visible |
-| Rollout | A page from release N−1 loads its static files from a release N unit |
+| Island failure | With a renderer error, the markdown is still visible |
+| Skew recovery | With the entry script returning `404` once, the page reloads and renders. With it always missing, the page shows the markdown within 5 s and stops reloading. A failed lazy import follows the same schedule. No policy violation is logged |
+| Header policy | Page responses carry a header policy containing only `frame-ancestors` |
 
 ## 15. Development
 
@@ -479,12 +518,13 @@ Content media move to object storage later.
 ## 16. Migration
 
 1. **This document** is reviewed and merged.
-2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget), then the renderer and its parity corpus, then the visual design. Built as an image on every release, including the previous release's static files.
+2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget), then the renderer and its parity corpus, then the visual design. Built as an image on every release.
 3. **Backend:**
+   - the content source interface (section 3.4);
    - a page handler that fills the template with the version 1.0 context;
    - content negotiation, `sitemap.xml` and `robots.txt`;
    - the startup checks;
-   - `404` for private pages, and visibility-filtered alternates;
+   - the header policy (section 9.2);
    - forwarded headers trusted only from the proxy;
    - removal of the markdown-to-HTML code, the old templates and the locale files.
 4. **Deployment:** the unit described in section 3.2, on a pre-production environment first.
@@ -498,4 +538,4 @@ Content media move to object storage later.
 4. **Syntax highlighting:** wanted, and if so, for which languages?
 5. **The external service links in navigation** (`site.links`): keep them configured by the backend, or move them into the frontend?
 6. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
-7. **Media of private pages:** accept the known gap until object storage, or route `/assets/` through the access check sooner?
+7. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
