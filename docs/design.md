@@ -10,7 +10,7 @@ The website becomes two cooperating parts:
 - **The backend** (FastAPI, Python) owns content and data. It resolves URLs, authorises actions, reads each page's markdown and metadata, converts the markdown into sanitised HTML, and fills an HTML template with them.
 - **The frontend** (this repository: TypeScript, Preact, Vite) owns presentation. It provides that HTML template, the stylesheets, and a small script that enhances the page and adds the interactive features.
 
-Converting markdown to HTML changes the format of the content, not its presentation: the HTML carries the structure the author wrote (headings, lists, code, emphasis), and how it looks is decided entirely by the frontend's template and stylesheets.
+Converting markdown to HTML changes the format of the content, not its presentation: the HTML carries the structure the author wrote (headings, lists, code, emphasis), and how it looks is decided by the frontend's template and stylesheets, apart from the `style` attributes the content itself carries (section 6.5).
 
 **The frontend is the glue.** The backend is one application among others that the reader's browser talks to; it knows nothing about the others (the chatbot, the external services). The frontend connects them: its template links to them, its islands call them, and its security policy allows them, from configuration supplied at deployment (section 3.7).
 
@@ -38,7 +38,7 @@ Every page is a real document with a clean URL. Each page response contains the 
 
 - **Two release pipelines and a version pair** to manage, for a site with one author. This buys independent ownership of the two parts.
 - **The rendered HTML is part of the contract.** The frontend's stylesheets depend on the markup the backend's renderer emits, including the syntax highlighter's class names (section 6.5). A change of renderer or highlighter is a contract change.
-- **The writer mode's preview depends on the backend.** Each preview is an API call (section 10), so it needs the network; a few tens of milliseconds per update.
+- **The writer mode's preview depends on the backend.** Each preview is an API call (section 10), so it needs the network: tens of milliseconds for a typical page, a few hundred for a very long one.
 
 ## 3. Architecture
 
@@ -79,7 +79,7 @@ Static file names are hashed, so a page always asks for the exact files of the b
 Rules:
 
 1. **A skewed page stays readable.** The article and the frame are in the HTML, so a missing script or stylesheet costs only the enhancements, or the styling, until the next page load. Lazily loaded files recover as described in section 8.2.
-2. **The `ETag` of a page covers everything that shapes it**: the representation (HTML or markdown), the markdown, the template's hash and the backend version (which includes the renderer). A release changes every `ETag`, so browsers fetch the new page.
+2. **The `ETag` of a page is a hash of the response body.** Anything that changes the page (the content, a translation added, an ancestor's title, the template, a renderer or dependency update) changes the `ETag`, so browsers fetch the new page. Computing it is cheap, since the article HTML is cached.
 3. **Rollouts add the new unit before removing the old one**, and the new unit receives traffic only once ready (section 3.8).
 
 **Later, an additive technique: a shared asset store.** Once media move to object storage (section 13), CI also uploads each release's static files to an append-only bucket, before the deployment changes. The frontend container serves its own files first and falls back to the bucket for files of other releases, on the same origin, so the security policy is unchanged. A page then finds its files on any unit. Serving local files first also keeps the bucket's expiry rule from affecting files the current release still uses.
@@ -89,7 +89,7 @@ Rules:
 The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.languages`, `sitemap.xml` and `/api/search` use only this interface.
 
 - **Today:** the markdown files, indexed in memory at startup and rebuilt when git-sync switches to a new revision (the backend checks the `current` link's target at most every few seconds). The rebuild happens off the request path; requests keep using the previous index until the new one is complete.
-- **Rendered HTML** is cached per page and revision, so a page is rendered once per content change, not once per request.
+- **Rendered HTML** is produced during the index rebuild, off the request path, and kept with the index; a page is rendered once per content revision and process, never on a request. Rendering is CPU-bound, so it runs outside the server's event loop (in a thread).
 - **Media** (`/assets/`, and the image dimensions of section 6.3) are read from the same content tree, outside this interface, until they move to object storage (section 13).
 - **Later:** the database. Replacing the source changes no URL, response or template variable.
 - **`sitemap.xml`** is generated from the interface, kept in memory, rebuilt when content changes, and served with an `ETag`. `lastmod` comes from each page's `updated` value, never from the current date.
@@ -274,7 +274,6 @@ The backend passes data and the rendered article only. All other markup, includi
 |---|---|---|
 | `page.kind` | `"page"` or `"not_found"` | |
 | `page.lang` | `"en"` or `"fr"` | Also used for `<html lang>` and to pick interface strings |
-| `page.path` | string | Path without language, e.g. `blog/post` |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
 | `page.default_url` | string | The URL without language (`https://example.com/blog/post`), used for `hreflang="x-default"`: it redirects by language |
 | `page.type` | string | From front matter (`blog`, ...); `website` when absent. The template maps it to `og:type` (`article` or `website`) |
@@ -415,7 +414,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
 </html>
 ```
 
-`strings` is the interface string catalogue (section 8.5), compiled into the template at build time.
+`strings` is the interface string catalogue (section 8.5). The build writes it into the template as a Jinja assignment (`{% set strings = {...} %}`) before the first use, so it is part of the template, not of the context.
 
 ### 6.5 Rendered HTML vocabulary
 
@@ -425,29 +424,33 @@ The template decides the presentation: markup, separators, styling and the JSON-
 |---|---|
 | Ordinary markdown (headings, paragraphs, lists, emphasis, links, images, block quotes, tables, strikethrough, inline code) | Standard HTML elements |
 | Heading identifiers | `id="h-{slug}"` on each heading, the slug derived from the heading text; the prefix avoids collisions with page elements and `document` properties |
-| Admonitions (`.. Type::` or `.. Type:: Title`) | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, for every type: note, tip, hint, important, attention, caution, warning, danger, error |
-| Fenced code blocks | `<div class="codehilite"><pre><code>…</code></pre></div>`, with tokens wrapped in `<span class="{token}">` using **Pygments token classes** (`k` keyword, `nf` function name, `s2` string, ...) |
-| Math (`$$…$$`) | MathML (`<math display="block">…</math>`), rendered natively by browsers |
+| Admonitions (`.. Type::` or `.. Type:: Title`) | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, for every type: note, tip, hint, important, attention, caution, warning, danger, error. `{Type}` keeps the author's case. The generic `.. admonition::` gives `class="admonition"` with no type class |
+| Fenced code blocks in a known language | `<div class="codehilite"><pre><span></span><code>…</code></pre></div>`, with tokens wrapped in `<span class="{token}">` using **Pygments token classes** (`k` keyword, `nf` function name, `s2` string, ...) |
+| Code without a language, in an unknown language, or indented | A bare `<pre><code>…</code></pre>`, with no wrapper and no token classes |
+| Math | MathML, rendered natively by browsers: `$$…$$` gives `<math display="block">`, `$…$` gives `<math display="inline">` |
+| Tables with aligned columns, ordered lists not starting at 1 | `style="text-align:…"` on `th` and `td`; `start` on `ol` |
 | Raw HTML written by the author | Kept as written, within the sanitiser's allowlist (section 9.3) |
 
 - **Pygments' class vocabulary** is stable and documented. The frontend's code colours are a stylesheet for these classes, generated from a Pygments style (`pygmentize -S <style> -f html`) or written for the token families; the current theme is the starting point.
-- **Reference rendering:** the backend's CI renders a reference page that exercises every row of this table (every admonition type, code in each language the content uses, a table, math, the raw HTML patterns of the content) and publishes the result. The frontend uses it as a fixture to develop and test its stylesheets. A dependency update that changes the output fails the backend's comparison test before it reaches production.
+- **Reference rendering:** the backend's CI renders a reference page that exercises every row of this table (every admonition type, code in each language the content uses and code without a language, code containing backticks, an aligned table, block and inline math, the raw HTML patterns of the content) and publishes the result. The frontend uses it as a fixture to develop and test its stylesheets. A dependency update that changes the output fails the backend's comparison test before it reaches production.
 - **Versioning:** a change to this vocabulary, such as another syntax highlighter or a different admonition markup, is a major contract change (section 11).
 
 ## 7. Rendering
 
 ### 7.1 Renderer
 
-The backend keeps its current renderer, so the switch changes no article's output:
+The backend keeps its current renderer, so the switch changes no article's visible output; it only adds heading identifiers and link `rel` values, and drops HTML comments:
 
 | Feature | Renderer |
 |---|---|
-| Markdown | `markdown2`, with the current extras: `metadata`, `admonitions`, `cuddled-lists`, `strike`, `markdown-in-html`, `fenced-code-blocks`, `latex`, `tables`; plus `header-ids` with the prefix of section 6.5 |
+| Markdown | `markdown2`, with the current extras: `metadata`, `admonitions`, `cuddled-lists`, `strike`, `markdown-in-html`, `fenced-code-blocks`, `latex`, `tables`; plus `header-ids` with `{"prefix": "h"}` (markdown2 adds the hyphen, giving `h-{slug}`) |
 | Syntax highlighting | Pygments, through `fenced-code-blocks` |
 | Math | `latex2mathml`, through `latex` |
 | Sanitising | `nh3` (section 9.3) |
 
-The rendered HTML is cached per page and content revision (section 3.4). The same function serves pages and the writer mode's preview (section 10), so both always agree.
+The rendered HTML is produced during the index rebuild (section 3.4). The same function serves pages and the writer mode's preview (section 10), so both always agree.
+
+**Known renderer defect, to fix before the switch.** With the `latex` extra, markdown2 2.5.6 leaks internal placeholders (`<!--CODE_BLOCK_n-->`) as visible text into fenced code that contains backticks, and the number `n` comes from a counter that persists across calls, so rendering the same page twice gives different output. The live site shows it today on the MLflow article. Deterministic output is required by the reference-rendering and parity tests (section 14). The `latex` extra also turns prose such as "$5 and $6" into inline math. The resolution is open (section 17).
 
 ### 7.2 Without JavaScript, and when the script fails
 
@@ -486,7 +489,7 @@ Progressive enhancements, optional and harmless where unsupported:
 
 ### 8.3 Styling the article
 
-The frontend's stylesheets style the vocabulary of section 6.5: standard elements, the admonition markup, the Pygments token classes and MathML. They are developed and tested against the backend's reference rendering. A test corpus of the current pages, rendered by the current backend and by the new one, is compared before the switch, attributes included (for example `target`), to catch anything the sanitiser removes.
+The frontend's stylesheets style the vocabulary of section 6.5, and give headings a `scroll-margin-top` so that a fragment target is not hidden under a fixed header: standard elements, the admonition markup, the Pygments token classes and MathML. They are developed and tested against the backend's reference rendering. A test corpus of the current pages, rendered by the current backend and by the new one, is compared before the switch, attributes included (for example `target`), to catch anything the sanitiser removes.
 
 ### 8.4 Interactive features (later)
 
@@ -561,7 +564,7 @@ frame-ancestors 'none'
 A browser enforces every policy it receives, so the header contains **only** `frame-ancestors`; the page policy stays the single place for everything else. A test enforces this.
 
 - **Scripts:** files from the site only. The page has no inline script; JSON-LD is data and is never executed.
-- **Style attributes** (`style-src-attr 'unsafe-inline'`): existing raw HTML in the contents uses `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
+- **Style attributes** (`style-src-attr 'unsafe-inline'`): existing raw HTML in the contents and markdown tables with aligned columns use `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
 - **Connections:** the site and the chatbot (section 8.4). The chatbot's origin is a placeholder filled at deployment (section 3.7).
 - **Images:** the site and, once media move, the object storage origin. No arbitrary `https:` origins, so raw HTML cannot load third-party tracking images.
 - **No `data:` URLs:** Vite's `assetsInlineLimit` is set to `0`, so no asset is inlined, and the policy allows none.
@@ -571,13 +574,45 @@ A browser enforces every policy it receives, so the header contains **only** `fr
 
 ### 9.3 Sanitising the rendered HTML
 
-The markdown may contain raw HTML from the author, so the backend sanitises the rendered HTML with **nh3** (bindings to the Rust library ammonia) before caching it, with an explicit allowlist:
+The markdown may contain raw HTML from the author, so the backend sanitises the rendered HTML with **nh3** (bindings to the Rust library ammonia) during the index rebuild, with an explicit allowlist derived from what the renderer and the current contents produce:
 
-- **elements:** the standard elements markdown produces, `aside`, `div`, `span`, `pre`, `code`, `img`, `center`, `br`, and the MathML elements `latex2mathml` emits;
-- **attributes:** `class` (admonitions and Pygments tokens), `id` (headings), `style` (raw HTML in the contents), `href`, `title` and `target` on links, `src`, `alt`, `width` and `height` on images, `display` and `xmlns` on `math`;
-- **links:** `rel="noopener noreferrer"` is set on every link;
-- **removed:** scripts, event-handler attributes, `javascript:` URLs, `form`, `input`, `button`, `textarea`, `select`, `style` elements, `iframe` and anything not on the allowlist;
-- nh3 pinned and kept up to date.
+```python
+TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "em", "strong",
+        "a", "img", "blockquote", "hr", "br", "pre", "code", "s",
+        "table", "thead", "tbody", "tr", "th", "td", "aside", "div", "span", "center",
+        "math", "mrow", "mi", "mn", "mo", "ms", "mtext", "mspace", "mfrac", "msqrt", "mroot",
+        "msub", "msup", "msubsup", "munder", "mover", "munderover", "mtable", "mtr", "mtd",
+        "mstyle", "mpadded", "mphantom", "menclose"}
+ATTRIBUTES = {
+    "*": {"class"},
+    **{h: {"id"} for h in ("h1", "h2", "h3", "h4", "h5", "h6")},
+    "a": {"href", "title"},
+    "img": {"src", "alt", "title", "width", "height"},
+    "ol": {"start"},
+    "div": {"style"}, "th": {"style"}, "td": {"style"},
+    "math": {"xmlns", "display"},
+    "mo": {"stretchy", "fence", "form", "accent", "lspace", "rspace", "separator",
+           "largeop", "movablelimits", "minsize", "maxsize"},
+    "mi": {"mathvariant"}, "mn": {"mathvariant"}, "mtext": {"mathvariant"}, "ms": {"mathvariant"},
+    "mover": {"accent"}, "munder": {"accentunder"}, "mfrac": {"linethickness"},
+    "mspace": {"width", "height", "depth", "linebreak"},
+    "mstyle": {"displaystyle", "scriptlevel", "mathvariant", "mathsize", "mathcolor", "mathbackground"},
+    "mtable": {"columnalign", "rowspacing", "columnspacing", "columnlines", "rowlines", "displaystyle"},
+    "mtd": {"columnalign"}, "menclose": {"notation"},
+    "mpadded": {"width", "height", "depth", "lspace", "voffset"},
+}
+nh3.clean(html, tags=TAGS, attributes=ATTRIBUTES,
+          tag_attribute_values={"a": {"target": {"_blank"}}},
+          link_rel="noopener noreferrer")
+```
+
+- `id` is allowed on headings only, and `style` on `div`, `th` and `td` only, so raw HTML cannot reuse identifiers the page or its scripts rely on;
+- `target` is allowed with the value `_blank` only, and every link receives `rel="noopener noreferrer"`;
+- everything else is removed: scripts, event-handler attributes, `javascript:` and `data:` URLs, `form`, `input`, `button`, `textarea`, `select`, `style` elements, `iframe`, `object`, `embed`, `base`, `meta`;
+- **before other authors can write:** `style` values are restricted to a list of properties (`filter_style_properties`), so content cannot overlay the page, and heading identifiers must carry the `h-` prefix;
+- nh3 is pinned and kept up to date.
+
+With this allowlist, every current page renders identically to the current site, apart from the heading identifiers, the link `rel` values and removed HTML comments (verified on all pages, December 2026).
 
 Sanitising happens once, on the server, before any reader receives the HTML. Today the only authors are trusted, but collaborative editing will add others, and sanitising from the start avoids a later gap. The writer mode's preview (section 10) goes through the same sanitiser.
 
@@ -593,7 +628,7 @@ Version 1 is small; it grows with the features.
 | Endpoint | Purpose | Notes |
 |---|---|---|
 | `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
-| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4). Takes markdown, returns sanitised HTML from the renderer of section 7.1, in the vocabulary of section 6.5. Rate-limited per user |
+| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4). Takes markdown (at most 256 KB), returns sanitised HTML from the renderer of section 7.1, in the vocabulary of section 6.5. Renders in a worker thread with a timeout. Rate-limited per user |
 
 Later: comments, sessions, live updates and collaborative editing (WebSocket). The API is covered by the contract version (section 6.1): a breaking change to it is a major contract change.
 
@@ -634,7 +669,7 @@ Content media move to object storage later.
 | Test | Checks |
 |---|---|
 | Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup |
-| Reference rendering | The backend's CI renders the reference page (section 6.5) and compares it with the committed result; the frontend's CI styles it |
+| Reference rendering | The backend's CI renders the reference page (section 6.5) twice and compares both with the committed result, so non-deterministic output fails; the frontend's CI styles it |
 | Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed; the raw HTML patterns of the contents, MathML and Pygments markup survive; `target` keeps its value and links gain `rel` |
 | Markup | Rendered fixtures pass an HTML validator |
 | Size budget | Section 8.6 |
@@ -678,3 +713,4 @@ Content media move to object storage later.
 3. **Writer mode:** should the device remember the toggle per page (local storage)? The default is no.
 4. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
 5. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
+6. **The `latex` defect (section 7.1):** fix it in markdown2 (upstream or a pinned patch), or replace the `latex` extra with a dedicated math step that leaves code untouched. Today the site has one formula.
