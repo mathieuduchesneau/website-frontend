@@ -101,7 +101,7 @@ browser: island reads the markdown from <noscript>, renders the article into #ap
 | Pattern | Served by | Meaning |
 |---|---|---|
 | `/{lang}/{path}` | backend | A page. `{path}` maps to `{path}.md`, or to `{path}/index.md` for a section |
-| `/{path}` (no language) | backend | `307` redirect to `/{lang}/{path}`, language chosen from `Accept-Language`, with `Vary: Accept-Language` |
+| `/{path}` (no language) | backend | `307` redirect to `/{lang}/{path}`, language chosen from `Accept-Language`, if the page exists in either language; otherwise `404` (section 5.1) |
 | `/` | backend | Redirect to the home page in the negotiated language |
 | `/static/…` | frontend | Build output: hashed, immutable files |
 | `/assets/…` | backend (later: object storage) | Content media: images, PDFs |
@@ -120,11 +120,14 @@ browser: island reads the markdown from <noscript>, renders the article into #ap
 | Case | Status | Template data |
 |---|---|---|
 | Page found | `200` | Full page |
-| Path without language | `307` | n/a |
+| Path without language, page exists in either language | `307` to the preferred language | n/a |
+| Path not in normal form (trailing or repeated slashes), page exists | `307` to the normal form | n/a |
 | Page missing, translation exists | `404` | `page.kind = "not_found"`, with a link to the translation |
-| Page missing | `404` | `page.kind = "not_found"` |
+| Page missing (with or without language in the path) | `404` | `page.kind = "not_found"` |
 
-- Every page is public. Whether unpublished content (drafts) will exist is open (section 17); if it does, it answers `404` exactly like a missing page and is left out of every listing.
+- The redirect always uses the language preferred by `Accept-Language`, even when the page exists only in the other language. The reader then receives the `404` with a link to the translation, and chooses.
+- Every page is public. A page whose `scope` is not `public` answers `404`, like a missing page, and is left out of every listing. Drafts are an open question (section 17).
+- These rules match the current backend, except that non-public pages answer `404` instead of `403`.
 - The `404` responses render the same template, so they show the site's frame in the right language. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
 
 ### 5.2 Content negotiation
@@ -145,13 +148,18 @@ Link: <https://example.com/en/blog/post>; rel="canonical"
 
 ### 5.3 Headers
 
-| Response | `Cache-Control` | Other |
-|---|---|---|
-| Page, `200` or `404` (HTML or markdown) | `no-cache`, revalidated with the `ETag` of section 3.3 | `Vary: Accept`, `Content-Language` |
-| `/static/…` | `public, max-age=31536000, immutable` | Served by the frontend container |
-| Redirect without language | `no-cache` | `Vary: Accept-Language` |
+**Caching**
 
-All responses: `X-Content-Type-Options: nosniff` and the header policy of section 9.2. HTML pages also carry the page policy, written into the template by the build (section 9.2).
+| Response | `Cache-Control` | Reason |
+|---|---|---|
+| Pages (`200`, `404`, HTML or markdown) | `no-cache`, with the `ETag` of section 3.3 | Content can change at any time under the same URL. The browser keeps a copy and revalidates it on every use; an unchanged page costs a `304` with no body. |
+| `/static/…` | `public, max-age=31536000, immutable` | File names contain a hash of their content, so changed content gets a new name. The browser never revalidates. |
+| `/assets/…` | `no-cache`, with an `ETag` | A media file can change under the same name (`cv.pdf`), so it follows the page rule. |
+| Redirect without language | `no-cache` | The destination depends on the reader. |
+
+**Variants:** pages carry `Vary: Accept` (HTML or markdown, section 5.2) and `Content-Language`. The redirect without language carries `Vary: Accept-Language`.
+
+**Security:** all responses carry `X-Content-Type-Options: nosniff` and the header policy of section 9.2. HTML pages also carry the page policy, written into the template by the build (section 9.2).
 
 ## 6. The template contract
 
@@ -219,7 +227,7 @@ Rules:
 
 ### 6.3 Front matter
 
-Current fields are `type`, `scope` and `title`. Every page is public; `scope` stays as it is until drafts are decided (section 17). Version 1.0 adds optional fields:
+Current fields are `type`, `scope` and `title`. Every page is public; a non-public `scope` answers `404` until drafts are decided (section 17). Version 1.0 adds optional fields:
 
 ```yaml
 ---
