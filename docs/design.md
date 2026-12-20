@@ -281,7 +281,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.markdown` | string | The page body, without front matter. Empty for `not_found` |
-| `page.languages` | list of `{lang, url, exists, current}` | One entry per supported language, in a fixed order: the same path in that language, whether the page exists there, and whether it is the requested language. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
+| `page.languages` | list of `{lang, url, exists}` | One entry per supported language, in a fixed order: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
 
 Rules:
@@ -373,7 +373,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <header>
     {# real links: site name (home), Blog, __GRAFANA_URL__, __MLFLOW_URL__ #}
     <nav aria-label="{{ t.languages }}">
-      {% for l in page.languages | rejectattr("current") %}
+      {% for l in page.languages | rejectattr("lang", "equalto", page.lang) %}
       {% if l.exists %}<a href="{{ l.url }}" hreflang="{{ l.lang }}" lang="{{ l.lang }}">{{ l.lang }}</a>
       {% else %}<span aria-disabled="true" lang="{{ l.lang }}">{{ l.lang }}</span>{% endif %}
       {% endfor %}
@@ -393,7 +393,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
     <article id="article"></article>
     <noscript id="page-markdown">{{ page.markdown }}</noscript>
     {% else %}
-    {% set elsewhere = page.languages | rejectattr("current") | selectattr("exists") | list %}
+    {% set elsewhere = page.languages | rejectattr("lang", "equalto", page.lang) | selectattr("exists") | list %}
     {% if elsewhere %}
     <h1>{{ t.translation_only_title }}</h1>
     <p>{{ t.translation_only_text }}</p>
