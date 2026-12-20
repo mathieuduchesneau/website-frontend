@@ -78,7 +78,7 @@ Static file names are hashed, so a page always asks for the exact files of the b
 
 Rules:
 
-1. **A skewed page stays readable.** The article and the frame are in the HTML, so a missing script or stylesheet costs only the enhancements, or the styling, until the next page load. Lazily loaded files recover as described in section 8.2.
+1. **A skewed page stays readable, and recovers its features.** The article and the frame are in the HTML, so a missing file never hides content. A small inline script reloads the page until the page and its files match, so the chat and the other features come back (section 7.3); lazily loaded files recover as described in section 8.2.
 2. **The `ETag` of a page is a hash of the response body.** Anything that changes the page (the content, a translation added, an ancestor's title, the template, a renderer or dependency update) changes the `ETag`, so browsers fetch the new page. Computing it is cheap, since the article HTML is cached.
 3. **Rollouts add the new unit before removing the old one**, and the new unit receives traffic only once ready (section 3.8).
 
@@ -138,7 +138,7 @@ The same frontend image runs in every environment. What differs (the addresses o
 
 - **Explicit list:** only the placeholders listed here are replaced. A listed variable that is missing stops the init step.
 - **Validation:** each value is checked before it is written: an origin is `https://host` with an optional port; a URL is an absolute `https` URL without quotes, spaces or angle brackets. An invalid value stops the init step, so the unit never becomes ready and the previous version keeps serving.
-- **Order:** placeholders are replaced before the backend compiles the template. They use no Jinja syntax.
+- **Order:** placeholders are replaced before the backend compiles the template. They use no Jinja syntax, and the recovery script contains none, so its hash is unaffected.
 - Adding an application is a frontend change: a placeholder, its validation, and its use in the template or an island.
 
 ### 3.8 Health and probes
@@ -334,8 +334,9 @@ The template decides the presentation: markup, separators, styling and the JSON-
 <html lang="{{ page.lang }}">
 <head>
   <meta charset="utf-8">
-  {# The page policy (section 9.2). #}
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; …; connect-src 'self' __CHATBOT_ORIGIN__; …">
+  {# The build writes the page policy and the recovery script here (sections 7.3 and 9.2). #}
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-…'; …; connect-src 'self' __CHATBOT_ORIGIN__; …">
+  <script>{% raw %}/* recovery script, minified, inserted by the build */{% endraw %}</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <link rel="icon" href="/static/favicon.ico">
   {% if page.kind == "page" %}
@@ -458,9 +459,21 @@ The article is in the HTML, so:
 
 - **clients without JavaScript** see the full rendered article inside the normal frame;
 - **agents and crawlers** read it as ordinary page content. In a live test (December 2026), ChatGPT's fetcher read page HTML without running JavaScript, claude.ai's browser rendered pages like a human, and a coding agent requested `text/markdown` (section 5.2); all of them receive the article;
-- **a script that fails to load** (version skew, a blocked file) or fails at run time costs only the enhancements and the interactive features. The article, the navigation and fragment links keep working.
+- **a script that fails to load** (version skew, a blocked file) or fails at run time never hides the article, the navigation or fragment links. The interactive features, the chat first among them, are restored by the recovery script (section 7.3).
 
-No inline script is needed: the page has nothing to recover.
+### 7.3 Recovery from skew and asset failures
+
+A constant inline script (under 1 KB) sits at the top of `<head>`, before any other script or stylesheet. Its source lives in this repository; the build minifies it and writes it into the template, inside `{% raw %}`, so Jinja never alters it. Its purpose is to bring back the features that depend on the page's files, the chat in particular, when those files fail to load.
+
+- **Detection:** a capture-phase `error` listener on `window` catches failed loads of `<script>` and `<link>` elements whose URL is under `/static/`. This covers the entry script, its static imports at any depth, preloads and stylesheets. Failures elsewhere are ignored.
+- **Retry:** the first failure reloads the page immediately. Further failures reload after 0.5 s, 1 s, 2 s and so on, until 5 s have passed since the first failure. Each reload is a new request, so it reaches whichever unit answers; once the old unit is gone, the page and its files match.
+- **Giving up:** when the 5 s are spent, the script stops reloading. The article stays readable; the features stay unavailable until the next page load. A failure that lasts that long is a broken or blocked file, not skew.
+- **State:** the time of the first failure and the attempt count are kept in `sessionStorage`, per tab, and shared with the lazy-import recovery of section 8.2. A new cycle starts only once the previous one is over 30 s old, so a permanently broken file cannot cause a reload loop. Without `sessionStorage`, the script does not retry.
+- **Security:** the script is allowed by its hash only (section 9.2). No other inline script runs.
+
+The detection, hash and loop-guard behaviour was verified in Chromium, Firefox and WebKit in December 2026, with a 404 on the entry script and on a static import, a wrong MIME type, and the production policy plus the hash.
+
+Alternatives considered: pinning a visitor to one release (needs a version-aware router, and does not cover pages opened before a release); copying the previous release's files into each image (an old unit cannot hold the files of a later release); tuning draining and surge (shortens the window only).
 
 ## 8. The frontend
 
@@ -478,7 +491,7 @@ No inline script is needed: the page has nothing to recover.
 
 The browser scrolls to `location.hash` by itself, since heading identifiers are in the HTML.
 
-**Lazily loaded features** (the writer mode's editor, the chat's conversation code) are fetched with dynamic `import()`. During a rollout such a file may be missing (section 3.3). The script listens for Vite's `vite:preloadError` event, fired when a dynamic import or its stylesheet fails, and reloads the page: immediately on the first failure, then after 0.5 s, 1 s, 2 s and so on, until 5 s have passed since the first failure. The time of the first failure and the attempt count are kept in `sessionStorage`; a new cycle starts only once the previous one is over 30 s old, so a permanently missing file cannot cause a reload loop. When it gives up, the feature reports that it is unavailable.
+**Lazily loaded features** (the writer mode's editor, the chat's conversation code) are fetched with dynamic `import()`. During a rollout such a file may be missing (section 3.3), and a failed dynamic import fires no element event, so the recovery script cannot see it. The script listens for Vite's `vite:preloadError` event, fired when a dynamic import or its stylesheet fails, and reloads the page on the schedule and with the state of section 7.3. When it gives up, the feature reports that it is unavailable.
 
 **Known gap:** a lazy import can fail long after the page loaded, for example when writer mode is entered in a tab opened before a release. The automatic reload then discards unsaved state on the page. The shared asset store (section 3.3) closes this gap, since the tab's files remain available. Once it exists, a later failure can show a notice offering a reload instead of reloading automatically.
 
@@ -540,11 +553,11 @@ The current styles (reading column width, tables, blockquotes, code, admonitions
 
 The policy has two parts, because a policy delivered in a `<meta>` element cannot set `frame-ancestors`, and because the chatbot's origin is known to the frontend, not to the backend.
 
-**Page policy:** written by the frontend into the template, as the first element after `<meta charset>`:
+**Page policy:** written by the frontend build into the template, as the first element after `<meta charset>`. The build computes the hash of the recovery script (section 7.3) from the exact text it inserts, so the two cannot drift:
 
 ```
 default-src 'self';
-script-src 'self';
+script-src 'self' 'sha256-<hash of the recovery script>';
 style-src-elem 'self';
 style-src-attr 'unsafe-inline';
 img-src 'self';
@@ -561,14 +574,14 @@ base-uri 'none'
 frame-ancestors 'none'
 ```
 
-A browser enforces every policy it receives, so the header contains **only** `frame-ancestors`; the page policy stays the single place for everything else. A test enforces this.
+A browser enforces every policy it receives, so the header contains **only** `frame-ancestors`. Adding `script-src` or `default-src` to it would block the recovery script despite its hash. A test enforces this.
 
-- **Scripts:** files from the site only. The page has no inline script; JSON-LD is data and is never executed.
+- **Scripts:** files from the site, plus the recovery script by its hash. `'unsafe-hashes'` and `'strict-dynamic'` are not used (`'strict-dynamic'` would disable `'self'`). JSON-LD is data and is never executed.
 - **Style attributes** (`style-src-attr 'unsafe-inline'`): existing raw HTML in the contents and markdown tables with aligned columns use `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
 - **Connections:** the site and the chatbot (section 8.4). The chatbot's origin is a placeholder filled at deployment (section 3.7).
 - **Images:** the site and, once media move, the object storage origin. No arbitrary `https:` origins, so raw HTML cannot load third-party tracking images.
 - **No `data:` URLs:** Vite's `assetsInlineLimit` is set to `0`, so no asset is inlined, and the policy allows none.
-- **Speculation rules** come from a response header, so no inline-script exception is needed.
+- **Speculation rules** come from a response header, so no further inline-script exception is needed.
 - **Development:** the Vite development server needs a relaxed policy; it applies only there.
 - **Responses that are not HTML pages** (static files, markdown, the API) carry the header policy only.
 
@@ -668,7 +681,7 @@ Content media move to object storage later.
 
 | Test | Checks |
 |---|---|
-| Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup |
+| Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup. The hash in the page policy matches the inline script in the rendered output |
 | Reference rendering | The backend's CI renders the reference page (section 6.5) twice and compares both with the committed result, so non-deterministic output fails; the frontend's CI styles it |
 | Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed; the raw HTML patterns of the contents, MathML and Pygments markup survive; `target` keeps its value and links gain `rel` |
 | Markup | Rendered fixtures pass an HTML validator |
@@ -676,7 +689,7 @@ Content media move to object storage later.
 | Renderer parity | The corpus of current pages (section 8.3) |
 | Browser smoke test | A fixture page, served with the production headers and policy, loads in a headless browser, shows the article, scrolls to a fragment, and logs no console errors or policy violations |
 | No JavaScript | The same page with scripting disabled shows the frame and the rendered article |
-| Script failure | With the entry script returning `404`, the article and navigation are intact. A failed lazy import reloads on the schedule of section 8.2 and stops after 5 s |
+| Skew recovery | With the entry script returning `404` once, the page reloads and the chat appears. With it always missing, the article and navigation stay intact and the page stops reloading after 5 s. A failed lazy import follows the same schedule. No policy violation is logged |
 | Header policy | Page responses carry a header policy containing only `frame-ancestors` |
 | Frontend configuration | The init step fills every placeholder, and fails on a missing or invalid value |
 | Screen sizes | The smoke test also runs at a phone width (390 px): no horizontal page scroll, navigation reachable, chat closed |
