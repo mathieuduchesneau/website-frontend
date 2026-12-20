@@ -96,6 +96,21 @@ browser ──GET /static/index-3f9a2c.js (cached)──▶ frontend container
 browser: island reads the markdown from <noscript>, renders the article into #app
 ```
 
+### 3.6 Backend configuration
+
+| Variable | Status | Meaning |
+|---|---|---|
+| `WEBSITE_TEMPLATE_FILE` | new | Path of the built template, e.g. `/template/index.html` in the deployment unit. The backend refuses to start if it is missing |
+| `WEBSITE_ORIGIN` | new | The site's origin, e.g. `https://example.com`; the source of every absolute URL (section 4) |
+| `WEBSITE_CONTENTS_DIR` | kept | The content files, until the content source moves to the database (section 3.4) |
+| `WEBSITE_BASE_DIR` | kept | Base for default paths |
+| `WEBSITE_SERVICES_*_URL` | kept | External service links, pending section 17 (question 5) |
+| `WEBSITE_FRONTEND_DIR`, `WEBSITE_TEMPLATES_DIR` | removed | Replaced by `WEBSITE_TEMPLATE_FILE` |
+| `WEBSITE_STATIC_DIR`, `WEBSITE_SERVE_STATIC` | removed | The frontend container serves `/static/` |
+| `WEBSITE_LOCALES_DIR` | removed | Interface strings move into the template (section 8.5) |
+
+A boolean variable, if one is added, is parsed from its value (`true` or `false`), and any other value stops the backend at startup. Presence alone never enables a feature.
+
 ## 4. URLs
 
 | Pattern | Served by | Meaning |
@@ -165,7 +180,7 @@ Link: <https://example.com/en/blog/post>; rel="canonical"
 
 ### 6.1 Mechanism
 
-The frontend's `index.html` is a Jinja template. Vite builds it: it replaces the entry `<script type="module" src="/src/main.ts">` with the hashed script and appends the stylesheet and preload links before `</head>`, leaving the rest of the file untouched. The backend loads the built file from `WEBSITE_FRONTEND_DIR` with:
+The frontend's `index.html` is a Jinja template. Vite builds it: it replaces the entry `<script type="module" src="/src/main.ts">` with the hashed script and appends the stylesheet and preload links before `</head>`, leaving the rest of the file untouched. The backend loads the built file named by `WEBSITE_TEMPLATE_FILE` (section 3.6) with:
 
 - `autoescape=True`: every `{{ value }}` is HTML-escaped (`&`, `<`, `>`, `"`, `'`);
 - `undefined=StrictUndefined`: a missing variable is an error, not an empty string.
