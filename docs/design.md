@@ -438,7 +438,7 @@ Each lives inside the page's island and calls the API. None changes the URL.
 
 - **Chat:** a second island, mounted on its own element in the frame (`<aside id="chat">`), outside the article, present on every page. Its code loads when the reader opens it. It calls the chatbot application directly, at the configured origin (section 3.7), with no proxy through the backend. The chatbot is public by design and is a separate application. Consequences:
   - the chatbot answers with `Access-Control-Allow-Origin` for the site's origin (its responsibility);
-  - its API is an interface of the frontend, versioned like the template contract: a chatbot change that breaks it is a major change for the chat island;
+  - it speaks the standard OpenAI-compatible Chat Completions API (`POST /v1/chat/completions`, streamed as server-sent events), so any compliant chatbot implementation can replace another without a frontend change;
   - the conversation is kept in `sessionStorage`, so it survives page loads.
 
 - **Search:** an overlay; results come from `GET /api/search` (section 10).
