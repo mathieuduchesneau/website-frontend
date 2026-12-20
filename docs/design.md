@@ -180,10 +180,18 @@ Link: <https://example.com/en/blog/post>; rel="canonical"
 
 ### 6.1 Mechanism
 
-The frontend's `index.html` is a Jinja template. Vite builds it: it replaces the entry `<script type="module" src="/src/main.ts">` with the hashed script and appends the stylesheet and preload links before `</head>`, leaving the rest of the file untouched. The backend loads the built file named by `WEBSITE_TEMPLATE_FILE` (section 3.6) with:
+The frontend's `index.html` is a Jinja template. Vite builds it: it replaces the entry `<script type="module" src="/src/main.ts">` with the hashed script and appends the stylesheet and preload links before `</head>`, leaving the rest of the file untouched. The backend reads the built file named by `WEBSITE_TEMPLATE_FILE` (section 3.6) and compiles it once, at startup, with no template loader: there is a single file, with no includes or inheritance. The environment sets, explicitly:
 
-- `autoescape=True`: every `{{ value }}` is HTML-escaped (`&`, `<`, `>`, `"`, `'`);
+- `autoescape=True`: every `{{ value }}` is HTML-escaped (`&`, `<`, `>`, `"`, `'`). Set explicitly rather than left to Jinja's file-extension detection, so that renaming the file cannot disable escaping;
 - `undefined=StrictUndefined`: a missing variable is an error, not an empty string.
+
+```python
+source = template_file.read_text(encoding="utf-8")
+env = jinja2.Environment(autoescape=True, undefined=jinja2.StrictUndefined)
+template = env.from_string(source)
+```
+
+Each page response renders this compiled template with its context and the status code of section 5.1.
 
 Rules for writing the template so that Vite leaves Jinja intact:
 
