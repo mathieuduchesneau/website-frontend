@@ -96,7 +96,7 @@ browser ──GET /en/blog/post──▶ reverse proxy ──▶ backend
                                                  3. render template with data
 browser ◀──── HTML: frame, <head> metadata, <noscript> markdown ────┘
 browser ──GET /static/index-3f9a2c.js (cached)──▶ frontend container
-browser: island reads the markdown from <noscript>, renders the article into #app
+browser: island reads the markdown from <noscript>, renders it into <article id="article">
 ```
 
 ### 3.6 Backend configuration
@@ -177,6 +177,7 @@ Link: <https://example.com/en/blog/post>; rel="canonical"
 
 - A missing page returns `404` with a short plain-text body, whatever the representation.
 - The HTML response also carries `Vary: Accept`. Each representation has its own `ETag`.
+- HTML pages advertise the markdown representation with `<link rel="alternate" type="text/markdown" href="…">`, pointing to the same URL.
 - Coding agents request markdown first. Browsers, and the chat assistants tested, request HTML.
 
 ### 5.3 Headers
@@ -301,6 +302,7 @@ The backend resolves `image` to an absolute URL and supplies its dimensions and 
   <title>{{ page.title }} · {{ site.name }}</title>
   <meta name="description" content="{{ page.description or t.site_description }}">
   <link rel="canonical" href="{{ page.url }}" vite-ignore>
+  <link rel="alternate" type="text/markdown" href="{{ page.url }}" vite-ignore>
   {% for alt in page.alternates %}
   <link rel="alternate" hreflang="{{ alt.lang }}" href="{{ alt.url }}" vite-ignore>
   {% endfor %}
@@ -332,7 +334,7 @@ The backend resolves `image` to an absolute URL and supplies its dimensions and 
   <header>{# site name, navigation (links to __GRAFANA_URL__, __MLFLOW_URL__), language switch: real links #}</header>
   <main>
     {% if page.kind == "page" %}
-    <div id="app"></div>
+    <article id="article"></article>
     <noscript id="page-markdown">{{ page.markdown }}</noscript>
     {% else %}
     <h1>{{ t.not_found_title }}</h1>
@@ -351,7 +353,7 @@ The backend resolves `image` to an absolute URL and supplies its dimensions and 
 
 The page's markdown is embedded in a `<noscript>` element, HTML-escaped by autoescaping.
 
-- **Browsers with JavaScript** never display `<noscript>` content. With scripting on, the HTML parser keeps its content as raw text, so entities such as `&lt;` stay literal. The island reads the text and decodes it with an inert parser (`new DOMParser().parseFromString(text, "text/html").documentElement.textContent`), never through `innerHTML` on a live element. It then renders the markdown and mounts the result in `#app`. No API call is needed to display a page.
+- **Browsers with JavaScript** never display `<noscript>` content. With scripting on, the HTML parser keeps its content as raw text, so entities such as `&lt;` stay literal. The island reads the text and decodes it with an inert parser (`new DOMParser().parseFromString(text, "text/html").documentElement.textContent`), never through `innerHTML` on a live element. It then renders the markdown and mounts the result in `#article`. No API call is needed to display a page.
 - **Clients without JavaScript** display the markdown inside the normal frame. A stylesheet rule keeps its line breaks: `noscript#page-markdown { display: block; white-space: pre-wrap; }`.
 - **Agents and crawlers that do not run JavaScript** read it as page content, along with the frame's real links. In a live test (December 2026), ChatGPT's fetcher read `<noscript>` content and did not run JavaScript, claude.ai's browser rendered the page like a human, and a coding agent requested `text/markdown` (section 5.2). The HTML specification defines `<noscript>` for exactly this case.
 - `<noscript>` is ignored by assistive technology when scripting is on, so screen readers read the article once.
@@ -359,8 +361,8 @@ The page's markdown is embedded in a `<noscript>` element, HTML-escaped by autoe
 **When scripting is on but the island fails**, `<noscript>` is not shown either. To avoid an empty page:
 
 - if the island's files fail to load (version skew, a blocked file), the recovery script of section 7.1 reloads the page, then shows the markdown;
-- if the island loads but rendering fails (a renderer error, a very old browser), the island's error handler shows the decoded markdown in a `<pre>` inside `#app`;
-- `#app` keeps a minimum height, and the frame is plain HTML, so the page is never blank;
+- if the island loads but rendering fails (a renderer error, a very old browser), the island's error handler shows the decoded markdown in a `<pre>` inside `#article`;
+- `#article` keeps a minimum height, and the frame is plain HTML, so the page is never blank;
 - section 14 tests these cases.
 
 The worst case for a reader with JavaScript is therefore the raw markdown inside the normal frame, never an empty article.
@@ -371,7 +373,7 @@ A constant inline script (under 1 KB) sits at the top of `<head>`, before any ot
 
 - **Detection:** a capture-phase `error` listener on `window` catches failed loads of `<script>` and `<link>` elements whose URL is under `/static/`. This covers the entry script, its static imports at any depth, preloads and stylesheets. Failures elsewhere are ignored.
 - **Retry:** the first failure reloads the page immediately. Further failures reload after 0.5 s, 1 s, 2 s and so on, until 5 s have passed since the first failure. Each reload is a new request, so it reaches whichever unit answers; once the old unit is gone, the page and its files match.
-- **Last resort:** when the 5 s are spent, the script stops reloading and shows the decoded markdown from `<noscript>` in a `<pre>` inside `#app`. A failure that lasts that long is a broken or blocked file, not skew.
+- **Last resort:** when the 5 s are spent, the script stops reloading and shows the decoded markdown from `<noscript>` in a `<pre>` inside `#article`. A failure that lasts that long is a broken or blocked file, not skew.
 - **State:** the time of the first failure and the attempt count are kept in `sessionStorage`, per tab. A new cycle starts only once the previous one is over 30 s old, so a permanently broken file cannot cause a reload loop. Without `sessionStorage`, the script skips the retries and shows the markdown at once.
 - **Lazily loaded files:** a failed dynamic `import()` fires no element event. The island listens for Vite's `vite:preloadError` event (fired for failed dynamic imports and their stylesheets) and applies the same schedule and state; when it gives up, the feature degrades (for example, math stays as source).
 - **Known gap:** a lazy import can fail long after the page loaded, for example when writer mode is entered in a tab opened before a release. The automatic reload then discards unsaved state on the page. The shared asset store (section 3.3) closes this gap, since the tab's files remain available. Once it exists, a later failure can show a notice offering a reload instead of reloading automatically.
@@ -399,7 +401,7 @@ Alternatives considered and rejected for the markdown container: visually hidden
 2. Render the article in a fixed order:
    1. **String transforms:** markdown to HTML with every marked extension, including heading identifiers.
    2. **Sanitise** the HTML (section 9.3).
-   3. **Insert** it into `#app`.
+   3. **Insert** it into `#article`.
    4. **DOM-only enhancements:** math rendered into placeholder elements, syntax highlighting if adopted.
 
    No string transform ever happens after sanitising.
@@ -407,15 +409,17 @@ Alternatives considered and rejected for the markdown container: visually hidden
 4. Scroll to `location.hash`, if any, and move focus to the target.
 5. Mount the interactive features that the page needs.
 
+The island mounts on `<article id="article">`, so browsers, reader modes and assistive technology identify the main content.
+
 To limit the delay and layout shift before the article appears:
 
 - the entry chunk stays small;
-- `#app` has a minimum height;
+- `#article` has a minimum height;
 - the frame and footer do not move when the article arrives.
 
 Progressive enhancements, optional and harmless where unsupported:
 
-- **Cross-document view transitions** (`@view-transition { navigation: auto; }`), checked so that they do not animate to an empty `#app`.
+- **Cross-document view transitions** (`@view-transition { navigation: auto; }`), checked so that they do not animate to an empty `#article`.
 - **Speculation rules** to prefetch a page when a link is hovered, delivered by the `Speculation-Rules` response header rather than an inline script (section 9.2).
 
 ### 8.3 Markdown features
