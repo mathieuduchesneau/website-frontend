@@ -425,33 +425,45 @@ The template decides the presentation: markup, separators, styling and the JSON-
 |---|---|
 | Ordinary markdown (headings, paragraphs, lists, emphasis, links, images, block quotes, tables, strikethrough, inline code) | Standard HTML elements |
 | Heading identifiers | `id="h-{slug}"` on each heading, the slug derived from the heading text; the prefix avoids collisions with page elements and `document` properties |
-| Admonitions (`.. Type::` or `.. Type:: Title`) | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, for every type: note, tip, hint, important, attention, caution, warning, danger, error. `{Type}` keeps the author's case. The generic `.. admonition::` gives `class="admonition"` with no type class |
+| Admonitions (`!!! type`, `!!! type "Title"`, or `!!! type ""` for no title; body indented by four spaces) | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, the current markup, for every type: note, tip, hint, important, attention, caution, warning, danger, error. Bodies may contain any markdown, including lists and code |
 | Fenced code blocks in a known language | `<div class="codehilite"><pre><span></span><code>…</code></pre></div>`, with tokens wrapped in `<span class="{token}">` using **Pygments token classes** (`k` keyword, `nf` function name, `s2` string, ...) |
-| Code without a language, in an unknown language, or indented | A bare `<pre><code>…</code></pre>`, with no wrapper and no token classes |
-| Math | MathML, rendered natively by browsers: `$$…$$` gives `<math display="block">`, `$…$` gives `<math display="inline">` |
+| Code without a language, or indented | A bare `<pre><code>…</code></pre>`, with no wrapper and no token classes |
+| Code in a language Pygments does not know | `<pre><code class="language-{name}">…</code></pre>`, without token classes |
+| Math | MathML, rendered natively by browsers: `$$…$$` gives `<math display="block">` (inside the paragraph when it is not separated by blank lines), `$…$` gives `<math display="inline">`. A `$` followed by a digit or a space is never math, so "$5 and $6" stays text |
 | Tables with aligned columns, ordered lists not starting at 1 | `style="text-align:…"` on `th` and `td`; `start` on `ol` |
+| Attributes written by the author (`{target="_blank"}` after a link, `{width="50%"}` after an image, `{.name}` before a block) | The attribute on the element, within the sanitiser's allowlist (section 9.3); this covers what the contents previously needed raw HTML for |
 | Raw HTML written by the author | Kept as written, within the sanitiser's allowlist (section 9.3) |
 
 - **Pygments' class vocabulary** is stable and documented. The frontend's code colours are a stylesheet for these classes, generated from a Pygments style (`pygmentize -S <style> -f html`) or written for the token families; the current theme is the starting point.
-- **Reference rendering:** the backend's CI renders a reference page that exercises every row of this table (every admonition type, code in each language the content uses and code without a language, code containing backticks, an aligned table, block and inline math, the raw HTML patterns of the content) and publishes the result. The frontend uses it as a fixture to develop and test its stylesheets. A dependency update that changes the output fails the backend's comparison test before it reaches production.
+- **Reference rendering:** the backend's CI renders a reference page that exercises every row of this table (every admonition type, code in each language the content uses, code without a language and in an unknown language, code containing backticks and `$`, an aligned table, block and inline math, prose with dollar amounts, author attributes, the raw HTML patterns of the content) and publishes the result. The frontend uses it as a fixture to develop and test its stylesheets. A dependency update that changes the output fails the backend's comparison test before it reaches production.
 - **Versioning:** a change to this vocabulary, such as another syntax highlighter or a different admonition markup, is a major contract change (section 11).
 
 ## 7. Rendering
 
 ### 7.1 Renderer
 
-The backend keeps its current renderer, so the switch changes no article's visible output; it only adds heading identifiers and link `rel` values, and drops HTML comments:
+The backend renders with **markdown-it-py** and the official plugins of the same project (`mdit-py-plugins`, Executable Books). Each feature the contents use is native to the parser or one of these plugins:
 
-| Feature | Renderer |
+| Feature | Provided by |
 |---|---|
-| Markdown | `markdown2`, with the current extras: `metadata`, `admonitions`, `cuddled-lists`, `strike`, `markdown-in-html`, `fenced-code-blocks`, `latex`, `tables`; plus `header-ids` with `{"prefix": "h"}` (markdown2 adds the hyphen, giving `h-{slug}`) |
-| Syntax highlighting | Pygments, through `fenced-code-blocks` |
-| Math | `latex2mathml`, through `latex` |
+| CommonMark (paragraphs, lists including lists directly after a paragraph, emphasis, links, images, block quotes, code, hard breaks, escapes) | markdown-it-py core, `commonmark` preset |
+| Tables (with column alignment), strikethrough | Core rules `table` and `strikethrough`, enabled on the `commonmark` preset (the `gfm-like` presets also enable automatic linking, which is not wanted) |
+| Front matter | `front_matter_plugin`; the YAML is parsed with a safe loader |
+| Admonitions | `admon_plugin`, rendered through its `render` hook to the markup of section 6.5 |
+| Syntax highlighting | The `highlight` option with `highlight_verbatim=True`, calling Pygments' `HtmlFormatter(cssclass="codehilite", wrapcode=True)` |
+| Math | `dollarmath_plugin(allow_space=False, allow_digits=False, double_inline=True)`, rendered to MathML by `latex2mathml`; an invalid formula is shown as its source instead of failing the page |
+| Heading identifiers | `anchors_plugin(min_level=1, max_level=6)` with an ASCII slug function and the `h-` prefix; duplicates get `-1`, `-2` |
+| Author attributes | `attrs_plugin` and `attrs_block_plugin` |
 | Sanitising | `nh3` (section 9.3) |
 
-The rendered HTML is produced during the index rebuild (section 3.4). The same function serves pages and the writer mode's preview (section 10), so both always agree.
+- **Versions:** `markdown-it-py>=4.4.0` and `mdit-py-plugins>=0.8.0`, pinned exactly in the lock file. Releases can change the output, so the reference rendering (section 6.5) and the parity corpus (section 8.3) run on every dependency update.
+- **The admonition renderer** depends on the plugin's token structure; a test covers it.
+- **CommonMark differences from the previous renderer**, none used by the contents today: an ordered list that does not start at 1 cannot interrupt a paragraph; underscores inside words (`snake_case`) are not emphasis; `markdown="1"` inside an HTML block is not supported.
+- **Defects of the previous renderer (markdown2) that this removes:** placeholders leaking into code that contains backticks (visible today on the MLflow article), prose with dollar amounts turned into math, a cache that grows and slows every render for the life of the process, and a page failure on an empty formula.
 
-**Known renderer defect, to fix before the switch.** With the `latex` extra, markdown2 2.5.6 leaks internal placeholders (`<!--CODE_BLOCK_n-->`) as visible text into fenced code that contains backticks, and the number `n` comes from a counter that persists across calls, so rendering the same page twice gives different output. The live site shows it today on the MLflow article. Deterministic output is required by the reference-rendering and parity tests (section 14). The `latex` extra also turns prose such as "$5 and $6" into inline math. The resolution is open (section 17).
+On the current contents, after the syntax port of section 16, the output is identical to today's except for the MLflow fix, HTML comments, and small layout-equivalent changes on three pages (verified December 2026). It is also about six times faster, and linear in input size.
+
+The rendered HTML is produced during the index rebuild (section 3.4). The same function serves pages and the writer mode's preview (section 10), so both always agree.
 
 ### 7.2 Without JavaScript, and when the script fails
 
@@ -502,7 +514,7 @@ Progressive enhancements, optional and harmless where unsupported:
 
 ### 8.3 Styling the article
 
-The frontend's stylesheets style the vocabulary of section 6.5, and give headings a `scroll-margin-top` so that a fragment target is not hidden under a fixed header: standard elements, the admonition markup, the Pygments token classes and MathML. They are developed and tested against the backend's reference rendering. A test corpus of the current pages, rendered by the current backend and by the new one, is compared before the switch, attributes included (for example `target`), to catch anything the sanitiser removes.
+The frontend's stylesheets style the vocabulary of section 6.5, and give headings a `scroll-margin-top` so that a fragment target is not hidden under a fixed header: standard elements, the admonition markup, the Pygments token classes and MathML. They are developed and tested against the backend's reference rendering. A test corpus of the current pages, rendered by the current backend and by the new one, is compared as HTML trees before the switch, attributes included (for example `target`), to catch anything the renderer changes or the sanitiser removes; the accepted differences (section 7.1) are listed in the test. After the switch, the corpus's new output is committed and the comparison stays as a regression test for dependency updates.
 
 ### 8.4 Interactive features (later)
 
@@ -625,7 +637,7 @@ nh3.clean(html, tags=TAGS, attributes=ATTRIBUTES,
 - **before other authors can write:** `style` values are restricted to a list of properties (`filter_style_properties`), so content cannot overlay the page, and heading identifiers must carry the `h-` prefix;
 - nh3 is pinned and kept up to date.
 
-With this allowlist, every current page renders identically to the current site, apart from the heading identifiers, the link `rel` values and removed HTML comments (verified on all pages, December 2026).
+The allowlist covers everything the renderer of section 7.1 emits for the current contents; the parity corpus (section 8.3) detects anything it removes.
 
 Sanitising happens once, on the server, before any reader receives the HTML. Today the only authors are trusted, but collaborative editing will add others, and sanitising from the start avoids a later gap. The writer mode's preview (section 10) goes through the same sanitiser.
 
@@ -706,7 +718,7 @@ Content media move to object storage later.
 2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget), the article stylesheets against the reference rendering, the chat island (replacing the current chat widget), then the visual design. Built as an image on every release.
 3. **Backend:**
    - the content source interface (section 3.4), with the rendered HTML cache;
-   - `header-ids` and nh3 added to the current renderer (section 7.1), and the reference rendering in CI;
+   - markdown-it-py with its plugins replacing markdown2 (section 7.1), nh3, and the reference rendering in CI;
    - a page handler that fills the template with the version 1.0 context;
    - content negotiation, `sitemap.xml` and `robots.txt`;
    - the startup checks;
@@ -715,7 +727,11 @@ Content media move to object storage later.
    - the health endpoints, `HEAD`, the URL limits answering `404`, and `WEBSITE_API_DOCS`;
    - the content index rebuilt on git-sync revisions;
    - removal of the old templates, the locale files, the chat widget and the service URL variables.
-4. **Contents:** `short_title` on section pages, whose titles are long.
+4. **Contents:**
+   - the admonitions ported to `!!! type "Title"` (21 occurrences), and the two hand-written HTML admonitions (the DNS-01 article) to native ones, by a script;
+   - raw HTML replaced by author attributes where possible (images, centred blocks, links that open in a new tab);
+   - the page that documents the markdown syntax rewritten for the new renderer;
+   - `short_title` on section pages, whose titles are long.
 5. **Deployment:** the unit described in section 3.2, with its probes (section 3.8), on a pre-production environment first.
 6. **Switch:** after the parity review and the preview checks (link preview debuggers, a no-JavaScript fetch, an agent fetch).
 
@@ -726,4 +742,3 @@ Content media move to object storage later.
 3. **Writer mode:** should the device remember the toggle per page (local storage)? The default is no.
 4. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
 5. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
-6. **The `latex` defect (section 7.1):** fix it in markdown2 (upstream or a pinned patch), or replace the `latex` extra with a dedicated math step that leaves code untouched. Today the site has one formula.
