@@ -12,18 +12,19 @@ The website becomes two cooperating parts:
 
 **The frontend is the glue.** The backend is one application among others that the reader's browser talks to; it knows nothing about the others (the chatbot, the external services). The frontend connects them: its template links to them, its islands call them, and its security policy allows them, from configuration supplied at deployment (section 3.7).
 
-Every page is a real document with a clean URL. Each page response already contains the site's frame (header, navigation, language switch, footer), the page's metadata (for link previews and search engines) and its markdown (for the script, for clients that do not run JavaScript, and for agents). The article and the interactive features (comments, live updates, the writer mode, search) live in a client-side component mounted on the page: an "island".
+Every page is a real document with a clean URL. Each page response already contains the site's frame (header, navigation, language switch, footer), the page's metadata (for link previews and search engines) and its markdown (for the script, for clients that do not run JavaScript, and for agents). The article and the interactive features (comments, live updates, the writer mode, search) live in client-side components mounted on the page, called "islands": one for the article and its features, one for the chat (section 8.4).
 
 ## 2. Goals, non-goals and costs
 
 ### Goals
 
 1. **No rendering on the server.** The backend passes markdown through; the browser renders it.
-2. **Clean URLs.** A path to a page plus an optional `#fragment`. No query strings and no actions (such as `/edit`) in URLs.
+2. **Clean URLs.** A path to a page plus an optional `#fragment`. No query strings and no actions (such as `/edit`) in URLs. A query string on a page request (tracking parameters on a shared link) is ignored and never appears in canonical URLs.
 3. **Real pages.** Every link is an ordinary page load. Back, forward, new tabs and bookmarks work natively.
 4. **Previews and search.** Link previews (LinkedIn, Teams, Slack, Discord, Messages, ...) show a title, description and image. Search engines and AI assistants can read the article text.
 5. **Small and fast.** Initial JavaScript stays within a size budget enforced in CI. Heavy features (the editor, math rendering) load only where they are used.
 6. **Clear ownership.** The backend can change without touching presentation, and the frontend can change without touching the backend, within a versioned contract.
+7. **Every screen size.** One HTML document per page, adapted to the screen by CSS alone, designed for phones first (section 8.7). The backend never detects devices, and no layout is decided by JavaScript.
 
 ### Non-goals
 
@@ -43,7 +44,7 @@ Every page is a real document with a clean URL. Each page response already conta
 
 | Part | Owner | Produces |
 |---|---|---|
-| Backend | website | Page responses (template + data), the JSON API, `sitemap.xml`, `robots.txt` |
+| Backend | website | Page responses (template + data), content media (`/assets/`), the JSON API, `sitemap.xml`, `robots.txt`, health endpoints |
 | Frontend | website-frontend | The page template (`index.html`, Jinja), static files (JS, CSS, fonts, icons), the interface strings, and the links to other applications |
 | Contents | website-contents | Markdown pages with front matter, media |
 
@@ -54,15 +55,18 @@ The backend and the frontend ship as two images that run side by side in one dep
 ```
 deployment unit "website"
 ├── init step: "template"   frontend image; writes the configured index.html into a shared scratch volume, then exits
-├── container: "backend"    backend image; reads the template from the shared volume
+├── sidecar:   "git-sync"   pulls website-contents every 30 s into a shared content volume
+├── container: "backend"    backend image; reads the template and the content volume
 └── container: "frontend"   frontend image; a static file server (nginx, unprivileged) for /static/
 ```
+
+- **git-sync** (a native sidecar, as today) publishes each new revision by switching a `current` symbolic link to a complete checkout, so the backend never sees a half-written tree. The backend rebuilds its content index when that link changes (section 3.4).
 
 - The init step fills the template's configuration placeholders (section 3.7) while copying it.
 - The init step runs to completion before both containers start, so the template is always present when the backend starts. The backend needs no retry logic.
 - The scratch volume lives and dies with the unit. Every new unit starts with the template of the frontend image it runs.
 - The backend serves no JavaScript or CSS. The reverse proxy sends `/static/` to the frontend container and everything else to the backend.
-- The static file server does not serve `index.html` (the raw template). It sends the security headers of section 9.2 on every response, errors included, and never marks a `404` as immutable.
+- The static file server does not serve `index.html` (the raw template). It sends the security headers of section 5.3 on every response, errors included, and never marks a `404` as immutable.
 
 ### 3.3 Releases and rollouts
 
@@ -75,7 +79,7 @@ Rules:
 
 1. **The browser recovers from skew** (section 7.1): a small inline script reloads the page until the page and its files match, and falls back to the markdown if they never do.
 2. **The `ETag` of a page covers everything that shapes it**: the representation (HTML or markdown), the markdown, the template's hash and the backend version. A release changes every `ETag`, so browsers fetch the new page.
-3. **Rollouts add the new unit before removing the old one**, and the new unit receives traffic only once ready (section 6.1).
+3. **Rollouts add the new unit before removing the old one**, and the new unit receives traffic only once ready (section 3.8).
 
 **Later, an additive technique: a shared asset store.** Once media move to object storage (section 13), CI also uploads each release's static files to an append-only bucket, before the deployment changes. The frontend container serves its own files first and falls back to the bucket for files of other releases, on the same origin, so the security policy is unchanged. A page then finds its files on any unit, and clients skip the reload. Serving local files first also keeps the bucket's expiry rule from affecting files the current release still uses. The recovery script stays.
 
@@ -83,7 +87,8 @@ Rules:
 
 The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.alternates`, `sitemap.xml` and `/api/search` use only this interface.
 
-- **Today:** the markdown files, indexed in memory when content is loaded.
+- **Today:** the markdown files, indexed in memory at startup and rebuilt when git-sync switches to a new revision (the backend checks the `current` link's target at most every few seconds). The rebuild happens off the request path; requests keep using the previous index until the new one is complete.
+- **Media** (`/assets/`, and the image dimensions of section 6.3) are read from the same content tree, outside this interface, until they move to object storage (section 13).
 - **Later:** the database. Replacing the source changes no URL, response or template variable.
 - **`sitemap.xml`** is generated from the interface, kept in memory, rebuilt when content changes, and served with an `ETag`. `lastmod` comes from each page's `updated` value, never from the current date.
 
@@ -107,12 +112,16 @@ browser: island reads the markdown from <noscript>, renders it into <article id=
 | `WEBSITE_ORIGIN` | new | The site's origin, e.g. `https://example.com`; the source of every absolute URL (section 4) |
 | `WEBSITE_CONTENTS_DIR` | kept | The content files, until the content source moves to the database (section 3.4) |
 | `WEBSITE_BASE_DIR` | kept | Base for default paths |
+| `WORKERS`, `HOST`, `PORT` | kept | Server process settings |
+| `WEBSITE_API_DOCS` | new | `true` serves FastAPI's interactive documentation (`/docs`, `/redoc`, `/openapi.json`); default `false`, the production setting |
 | `WEBSITE_FRONTEND_DIR`, `WEBSITE_TEMPLATES_DIR` | removed | Replaced by `WEBSITE_TEMPLATE_FILE` |
 | `WEBSITE_STATIC_DIR`, `WEBSITE_SERVE_STATIC` | removed | The frontend container serves `/static/` |
 | `WEBSITE_LOCALES_DIR` | removed | Interface strings move into the template (section 8.5) |
 | `WEBSITE_SERVICES_*_URL` | removed | Links to other applications belong to the frontend (section 3.7) |
 
-A boolean variable, if one is added, is parsed from its value (`true` or `false`), and any other value stops the backend at startup. Presence alone never enables a feature.
+Logs (access and errors) go to standard output, from both containers.
+
+A boolean variable is parsed from its value (`true` or `false`), and any other value stops the backend at startup. Presence alone never enables a feature.
 
 ### 3.7 Frontend configuration
 
@@ -129,6 +138,17 @@ The same frontend image runs in every environment. What differs (the addresses o
 - **Order:** placeholders are replaced before the backend compiles the template. They use no Jinja syntax, and the recovery script contains none, so its hash is unaffected.
 - Adding an application is a frontend change: a placeholder, its validation, and its use in the template or an island.
 
+### 3.8 Health and probes
+
+Today the probes request `/en/home`, which ties the unit's health to one content page. Instead:
+
+| Container | Readiness | Liveness |
+|---|---|---|
+| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1) and the content index is built | `GET /healthz/live`: `200` while the process serves requests |
+| frontend | `GET /healthz` on nginx: `200` | same |
+
+The health paths are not pages: they are excluded from the sitemap and from the page route, and carry `Cache-Control: no-store`.
+
 ## 4. URLs
 
 | Pattern | Served by | Meaning |
@@ -141,8 +161,9 @@ The same frontend image runs in every environment. What differs (the addresses o
 | `/api/…` | backend | JSON API used by the island |
 | `/sitemap.xml`, `/robots.txt` | backend | Generated |
 
-- Languages: `en`, `fr`. A page and its translation share the same `{path}` under different languages (`/en/blog/post`, `/fr/blog/post`).
+- Languages: `en`, `fr`. The preferred language is the supported language with the highest `q` in `Accept-Language`, ignoring region subtags (`fr-CA` counts as `fr`); `en` when none matches. A page and its translation share the same `{path}` under different languages (`/en/blog/post`, `/fr/blog/post`).
 - Fragments (`#section`, later `#comment-42`) address parts of a page. Heading identifiers are generated by the renderer in the browser, so the island scrolls to the fragment after rendering.
+- Pages answer `HEAD` like `GET`, without a body.
 - `/static/` is the frontend's prefix (Vite `base`), distinct from `/assets/`, which already serves content media.
 - The site's absolute URLs (canonical, Open Graph, sitemap) are built from a configured origin (`WEBSITE_ORIGIN`, section 3.6), never from the request's `Host` or `X-Forwarded-*` headers. The backend trusts forwarded headers only from the reverse proxy.
 
@@ -154,13 +175,15 @@ The same frontend image runs in every environment. What differs (the addresses o
 |---|---|---|
 | Page found | `200` | Full page |
 | Path without language, page exists in either language | `307` to the preferred language | n/a |
-| Path not in normal form (trailing or repeated slashes), page exists | `307` to the normal form | n/a |
+| Path not in normal form, page exists | `307` to the normal form | n/a |
+| Path longer than 256 characters or deeper than 5 segments | `404` | `page.kind = "not_found"` |
 | Page missing, translation exists | `404` | `page.kind = "not_found"`, with a link to the translation |
 | Page missing (with or without language in the path) | `404` | `page.kind = "not_found"` |
 
 - The redirect always uses the language preferred by `Accept-Language`, even when the page exists only in the other language. The reader then receives the `404` with a link to the translation, and chooses.
 - Every page is public. A page whose `scope` is not `public` answers `404`, like a missing page, and is left out of every listing. Drafts are an open question (section 17).
-- These rules match the current backend, except that non-public pages answer `404` instead of `403`.
+- **Normal form** (as today): lowercase; no trailing or repeated slashes; no `index` segment (`/en/blog/index` becomes `/en/blog`); characters other than letters, digits, `-` and `/` are removed. A query string is ignored (section 2).
+- These rules keep the current behaviour, with three changes: non-public pages answer `404` instead of `403`, over-long or over-deep paths answer `404` instead of `500`, and `HEAD` is answered instead of `405`.
 - The `404` responses render the same template, so they show the site's frame in the right language. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
 
 ### 5.2 Content negotiation
@@ -175,7 +198,7 @@ X-Robots-Tag: noindex
 Link: <https://example.com/en/blog/post>; rel="canonical"
 ```
 
-- A missing page returns `404` with a short plain-text body, whatever the representation.
+- A missing page requested as markdown returns `404` with a short plain-text body. Requested as HTML, it renders the template (section 5.1).
 - The HTML response also carries `Vary: Accept`. Each representation has its own `ETag`.
 - HTML pages advertise the markdown representation with `<link rel="alternate" type="text/markdown" href="…">`, pointing to the same URL.
 - Coding agents request markdown first. Browsers, and the chat assistants tested, request HTML.
@@ -240,6 +263,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `site.origin` | string | `https://example.com` |
 | `site.name` | string | `Mathieu Duchesneau` |
 | `site.backend_version` | string | `0.4.0` |
+| `site.year` | integer | `2026`; the current year, for the footer |
 
 **`page`**
 
@@ -259,6 +283,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.markdown` | string | The page body, without front matter. Empty for `not_found` |
 | `page.translation_url` | string or `None` | For `not_found`: the page in the other language, if it exists |
+| `page.switch_url` | string | The same path in the other language, whether or not that page exists, for the language switch. A missing translation leads to the `404` with a link back, as today |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
 
 Rules:
@@ -287,6 +312,8 @@ updated: 2026-12-22
 
 The backend resolves `image` to an absolute URL and supplies its dimensions and type (read once from the file and cached).
 
+`type: blog` marks articles and the section pages that introduce them; both receive article metadata (section 12). Metadata fields without a value, such as a missing `published`, are omitted rather than sent empty.
+
 `short_title` is a shorter form of the title, for places with little room, such as breadcrumbs. When absent, `title` is used.
 
 **Breadcrumbs.** The backend derives `page.breadcrumbs` from the content tree through the content source (section 3.4), for every kind of page, not only articles:
@@ -311,8 +338,9 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-…'; …">
   <script>{% raw %}/* recovery script, minified, inserted by the build */{% endraw %}</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/static/favicon.ico">
   {% if page.kind == "page" %}
-  <title>{{ page.title }} · {{ site.name }}</title>
+  <title>{{ page.title }}{% if site.name not in page.title %} · {{ site.name }}{% endif %}</title>
   <meta name="description" content="{{ page.description or t.site_description }}">
   <link rel="canonical" href="{{ page.url }}" vite-ignore>
   <link rel="alternate" type="text/markdown" href="{{ page.url }}" vite-ignore>
@@ -328,13 +356,13 @@ The template decides the presentation: markup, separators, styling and the JSON-
   {% endif %}
   {# ... remaining Open Graph and Twitter tags ... #}
   {% if page.type == "blog" %}
-  <script type="application/ld+json">{{ {
-    "@context": "https://schema.org", "@type": "BlogPosting",
-    "headline": page.title, "datePublished": page.published, "dateModified": page.updated,
-    "image": page.image.url if page.image else none,
-    "author": {"@type": "Person", "name": site.name, "url": site.origin},
-    "mainEntityOfPage": page.url, "inLanguage": page.lang
-  } | tojson }}</script>
+  {% set ld = {"@context": "https://schema.org", "@type": "BlogPosting",
+               "headline": page.title, "mainEntityOfPage": page.url, "inLanguage": page.lang,
+               "author": {"@type": "Person", "name": site.name, "url": site.origin}} %}
+  {% if page.published %}{% set _ = ld.update({"datePublished": page.published}) %}{% endif %}
+  {% if page.updated %}{% set _ = ld.update({"dateModified": page.updated}) %}{% endif %}
+  {% if page.image %}{% set _ = ld.update({"image": page.image.url}) %}{% endif %}
+  <script type="application/ld+json">{{ ld | tojson }}</script>
   {% endif %}
   {% else %}
   <title>{{ t.not_found_title }} · {{ site.name }}</title>
@@ -344,7 +372,10 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <script type="module" src="/src/main.ts"></script>
 </head>
 <body>
-  <header>{# site name, navigation (links to __GRAFANA_URL__, __MLFLOW_URL__), language switch: real links #}</header>
+  <header>
+    {# real links: site name (home), Blog, __GRAFANA_URL__, __MLFLOW_URL__ #}
+    <a href="{{ page.switch_url }}" hreflang="{{ t.other_lang }}" lang="{{ t.other_lang }}">{{ t.switch_language }}</a>
+  </header>
   <main>
     {% if page.breadcrumbs %}
     <nav aria-label="{{ t.breadcrumb }}">
@@ -359,12 +390,23 @@ The template decides the presentation: markup, separators, styling and the JSON-
     <article id="article"></article>
     <noscript id="page-markdown">{{ page.markdown }}</noscript>
     {% else %}
+    {% if page.translation_url %}
+    <h1>{{ t.translation_only_title }}</h1>
+    <p>{{ t.translation_only_text }}</p>
+    <p><a href="{{ page.translation_url }}">{{ t.read_in_other_language }}</a></p>
+    {% else %}
     <h1>{{ t.not_found_title }}</h1>
-    {% if page.translation_url %}<p><a href="{{ page.translation_url }}">{{ t.read_in_other_language }}</a></p>{% endif %}
+    <p>{{ t.not_found_text }}</p>
+    <p><a href="/{{ page.lang }}/home">{{ t.back_home }}</a></p>
+    {% endif %}
     {% endif %}
   </main>
   <aside id="chat"></aside>
-  <footer>{# ... #}</footer>
+  <footer>
+    © {{ site.year }} {{ site.name }}
+    {# links to Google Scholar, GitHub and LinkedIn (also JSON-LD sameAs) #}
+    <span>{{ t.version }} {{ site.backend_version }} · {# frontend version, written by the build #}</span>
+  </footer>
 </body>
 </html>
 ```
@@ -399,6 +441,7 @@ A constant inline script (under 1 KB) sits at the top of `<head>`, before any ot
 - **State:** the time of the first failure and the attempt count are kept in `sessionStorage`, per tab. A new cycle starts only once the previous one is over 30 s old, so a permanently broken file cannot cause a reload loop. Without `sessionStorage`, the script skips the retries and shows the markdown at once.
 - **Lazily loaded files:** a failed dynamic `import()` fires no element event. The island listens for Vite's `vite:preloadError` event (fired for failed dynamic imports and their stylesheets) and applies the same schedule and state; when it gives up, the feature degrades (for example, math stays as source).
 - **Known gap:** a lazy import can fail long after the page loaded, for example when writer mode is entered in a tab opened before a release. The automatic reload then discards unsaved state on the page. The shared asset store (section 3.3) closes this gap, since the tab's files remain available. Once it exists, a later failure can show a notice offering a reload instead of reloading automatically.
+- **Chat state:** the same script restores the chat's open or closed state from `sessionStorage` onto the `<html>` element before the first paint, so the chat never appears in one state and then switches (section 8.4).
 - **Security:** the script is allowed by its hash only (section 9.2). No other inline script runs.
 
 The detection, hash and loop-guard behaviour was verified in Chromium, Firefox and WebKit in December 2026, with a 404 on the entry script and on a static import, a wrong MIME type, and the production policy plus the hash.
@@ -424,7 +467,7 @@ Alternatives considered and rejected for the markdown container: visually hidden
    1. **String transforms:** markdown to HTML with every marked extension, including heading identifiers.
    2. **Sanitise** the HTML (section 9.3).
    3. **Insert** it into `#article`.
-   4. **DOM-only enhancements:** math rendered into placeholder elements, syntax highlighting if adopted.
+   4. **DOM-only enhancements:** math rendered into placeholder elements, then syntax highlighting.
 
    No string transform ever happens after sanitising.
 3. On any failure, fall back to the decoded markdown (section 7).
@@ -452,22 +495,24 @@ The contents currently rely on these renderer features, which the frontend must 
 |---|---|
 | Tables, fenced code blocks, strikethrough | marked (GFM) |
 | Heading identifiers for fragments | `marked-gfm-heading-id`, with a prefix so that no identifier collides with a `document` property (section 9.3) |
-| Admonitions (`.. Note::`, `.. Tip:: Title`, `.. Attention::`, `.. Danger::`) | A marked extension, same syntax |
+| Admonitions: `.. Type::` or `.. Type:: Title`, for every type the current site styles (note, tip, hint, important, attention, caution, warning, danger, error) | A marked extension, same syntax, emitting the current markup: `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, so existing styles and raw HTML keep working |
 | Math (`latex`) | KaTeX, loaded only on pages that contain math, rendered into DOM nodes after sanitising |
 | Raw HTML, and markdown inside HTML blocks | Allowed, then sanitised (section 9.3) |
-| "Cuddled" lists (a list right after a paragraph) | Verify behaviour against current pages |
-| Syntax highlighting | Optional; lazy-loaded if adopted |
+| "Cuddled" lists (a list right after a paragraph) | Native in marked (CommonMark); confirmed by the parity corpus |
+| Syntax highlighting, used today on 37 blocks (bash, yaml, css, python, markdown, text) | Required. Loaded only on pages with code, for at least those languages, with the current colour theme as the starting point |
 
-A test corpus of the current pages, rendered by the old and the new renderer, is reviewed before the switch.
+A test corpus of the current pages, rendered by the old and the new renderer, is reviewed before the switch. It compares attributes (for example `target`), not only the visible result.
 
 ### 8.4 Interactive features (later)
 
-Each lives inside the page's island and calls the API. None changes the URL.
+Except the chat, each lives inside the article's island and calls the API. None changes the URL.
 
-- **Chat:** a second island, mounted on its own element in the frame (`<aside id="chat">`), outside the article, present on every page. Its code loads when the reader opens it. It calls the chatbot application directly, at the configured origin (section 3.7), with no proxy through the backend. The chatbot is public by design and is a separate application. Consequences:
+- **Chat:** a second island, mounted on its own element in the frame (`<aside id="chat">`), outside the article, present on every page. It starts closed on narrow screens and open on wide ones; once the reader opens or closes it, that choice holds for the rest of the visit (section 7.1). Its code loads after the article when it starts open, otherwise when the reader opens it. On narrow screens it opens full screen; on wide screens it floats and stays clear of the footer. It calls the chatbot application directly, at the configured origin (section 3.7), with no proxy through the backend. The chatbot is public by design and is a separate application. Consequences:
   - the chatbot answers with `Access-Control-Allow-Origin` for the site's origin (its responsibility);
   - it speaks the standard OpenAI-compatible Chat Completions API (`POST /v1/chat/completions`, streamed as server-sent events), so any compliant chatbot implementation can replace another without a frontend change;
-  - the conversation is kept in `sessionStorage`, so it survives page loads.
+  - the conversation and the open or closed state are kept in `sessionStorage`, so they survive page loads within the visit;
+  - the model is taken from the standard `GET /v1/models` (`data[0].id`), and its name is shown in the chat's information tooltip, or a "not available" text when the request fails;
+  - the persona instructions (who the assistant speaks about) belong to the chatbot application. Until it provides them, the island sends them as the first system message, as today.
 
 - **Search:** an overlay; results come from `GET /api/search` (section 10).
 - **Writer mode:** a toggle on the page. Collaborative editing on the markdown text (CodeMirror, Yjs), loaded only when the mode is entered.
@@ -475,11 +520,24 @@ Each lives inside the page's island and calls the API. None changes the URL.
 
 ### 8.5 Interface strings
 
-Interface strings (navigation labels, the breadcrumb label, the language switch, error page text, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the island. The backend's locale files retire.
+Interface strings (navigation labels, the breadcrumb label, the language switch, the footer's labels, both error pages' titles, text and links, the chat's title, greeting, placeholder, button, error and "not available" texts, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the island. The backend's locale files retire.
 
 ### 8.6 Budget
 
 CI fails when the initial JavaScript of a page exceeds **30 KB gzipped** (excluding lazily loaded features). The budget is revisited deliberately, never raised silently.
+
+### 8.7 Screen sizes
+
+Styles are written for phones first, then extended for wider screens with media queries. The stylesheet loads in `<head>` before the first paint, so the right layout applies from the first frame. Components with distinct small-screen behaviour:
+
+- **Navigation:** fits or collapses into a menu built without JavaScript (`<details>` or the `popover` attribute), so it works before and without the island.
+- **Breadcrumbs:** the parent only, as a back link, on narrow screens; the full trail on wide ones.
+- **Chat:** full screen when open on narrow screens (section 8.4).
+- **Wide content** (code blocks, tables, equations): scrolls horizontally inside its own box; the page itself never scrolls sideways.
+- **Images:** never wider than their container.
+- **Touch targets:** at least 44 CSS pixels.
+
+The current styles (reading column width, tables, blockquotes, code, admonitions) are the starting point of the visual design.
 
 ## 9. Security
 
@@ -500,7 +558,7 @@ default-src 'self';
 script-src 'self' 'sha256-<hash of the recovery script>';
 style-src-elem 'self';
 style-src-attr 'unsafe-inline';
-img-src 'self' data:;
+img-src 'self';
 font-src 'self';
 connect-src 'self' __CHATBOT_ORIGIN__;
 form-action 'self';
@@ -519,7 +577,7 @@ A browser enforces every policy it receives, so the header contains **only** `fr
 - **Style attributes** (`style-src-attr 'unsafe-inline'`): KaTeX output and existing raw HTML in the contents use `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
 - **Connections:** the site and the chatbot (section 8.4). The chatbot's origin is a placeholder filled at deployment (section 3.7).
 - **Images:** the site and, once media move, the object storage origin. No arbitrary `https:` origins, so raw HTML cannot load third-party tracking images.
-- **Fonts:** Vite's `assetsInlineLimit` is set to `0`, so no asset becomes a `data:` URL.
+- **No `data:` URLs:** Vite's `assetsInlineLimit` is set to `0`, so no asset is inlined, and the policy allows none.
 - **Inline scripts:** only the recovery script, by its hash. `'unsafe-hashes'` and `'strict-dynamic'` are not used (`'strict-dynamic'` would disable `'self'`).
 - **Speculation rules** come from a response header, so no further inline-script exception is needed. JSON-LD and `<noscript>` are never executed.
 - **Development:** the Vite development server needs a relaxed policy; it applies only there.
@@ -530,6 +588,7 @@ A browser enforces every policy it receives, so the header contains **only** `fr
 The rendered markdown may contain raw HTML from the author, so it is sanitised in the browser with DOMPurify before insertion, with an explicit configuration:
 
 - forbidden elements: `form`, `input`, `button`, `textarea`, `select`, `style`, `iframe`;
+- `target` allowed (the content opens some links in a new tab), with a hook that sets `rel="noopener noreferrer"` on every link that has a `target`;
 - heading identifiers prefixed by the renderer, because DOMPurify's default `SANITIZE_DOM` removes identifiers that collide with `document` properties (a heading called "Cookie" would lose its anchor);
 - DOMPurify pinned and kept up to date, since its releases fix mutation-based bypasses.
 
@@ -552,6 +611,8 @@ Later: comments, sessions, live updates and collaborative editing (WebSocket). T
 
 `robots.txt` must not disallow `/api/` or `/static/`: search engines need them to render pages.
 
+FastAPI's interactive documentation is off in production (`WEBSITE_API_DOCS`, section 3.6).
+
 ## 11. Versioning
 
 - **The contract** (template context and API) has its own version, `major.minor`, declared by the template (section 6.1).
@@ -567,11 +628,11 @@ Requirements the template and the backend meet together:
   - `hreflang` for every language of the page plus `x-default`;
   - Open Graph: `og:type`, `og:title`, `og:description`, `og:url`, `og:site_name`, `og:locale` (`en_CA`, `fr_CA`), `og:locale:alternate`, and `og:image` with `:width`, `:height`, `:alt`, `:type`;
   - `twitter:card` (`summary_large_image`);
-  - JSON-LD `BlogPosting` for articles only, with headline, dates, author and image;
+  - JSON-LD `BlogPosting` for `type: blog` pages, with headline, author, and the dates and image when present (section 6.3);
   - JSON-LD `BreadcrumbList` when the page has breadcrumbs, so search results show the path by title.
 - **Attribute syntax:** double quotes, `property="og:…"`. Metadata sits early in `<head>`.
 - **Preview images:** 1200×630, PNG or JPEG, under 300 KB, absolute HTTPS URL, a new URL when the image changes (fetchers cache by URL). No SVG.
-- **`sitemap.xml`:** lists every page in both languages with its alternates and `lastmod` (section 3.4). `robots.txt` points to it.
+- **`sitemap.xml`:** lists every page in each language it exists in, with its alternates and `lastmod` (section 3.4). `robots.txt` points to it.
 
 ## 13. Media
 
@@ -594,6 +655,8 @@ Content media move to object storage later.
 | Skew recovery | With the entry script returning `404` once, the page reloads and renders. With it always missing, the page shows the markdown within 5 s and stops reloading. A failed lazy import follows the same schedule. No policy violation is logged |
 | Header policy | Page responses carry a header policy containing only `frame-ancestors` |
 | Frontend configuration | The init step fills every placeholder, and fails on a missing or invalid value |
+| Screen sizes | The smoke test also runs at a phone width (390 px): no horizontal page scroll, navigation reachable, chat closed |
+| Routing | Normal-form redirects, ignored query strings, `HEAD`, over-long paths (`404`), health endpoints |
 
 ## 15. Development
 
@@ -611,15 +674,21 @@ Content media move to object storage later.
    - the startup checks;
    - the header policy (section 9.2);
    - forwarded headers trusted only from the proxy;
+   - the health endpoints, `HEAD`, the URL limits answering `404`, and `WEBSITE_API_DOCS`;
+   - the content index rebuilt on git-sync revisions;
    - removal of the markdown-to-HTML code, the old templates, the locale files, the chat widget and the service URL variables.
-4. **Deployment:** the unit described in section 3.2, on a pre-production environment first.
-5. **Switch:** after the parity review and the preview checks (link preview debuggers, a no-JavaScript fetch, an agent fetch).
+4. **Contents:**
+   - `short_title` on section pages, whose titles are long;
+   - a notice on the pages that describe the old renderer (markdown2 and Pygments) saying it no longer applies;
+   - the raw HTML block that carries pre-highlighted code (the DNS-01 article) rewritten as markdown.
+5. **Deployment:** the unit described in section 3.2, with its probes (section 3.8), on a pre-production environment first.
+6. **Switch:** after the parity review and the preview checks (link preview debuggers, a no-JavaScript fetch, an agent fetch).
 
 ## 17. Open questions
 
 1. **Front matter:** are the proposed fields right? Should `published` be required for articles?
 2. **A site-wide default preview image:** which design?
 3. **Writer mode:** should the device remember the toggle per page (local storage)? The default is no.
-4. **Syntax highlighting:** wanted, and if so, for which languages?
+4. **Syntax highlighting library:** which one, balancing size against fidelity to the current rendering?
 5. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
 6. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
