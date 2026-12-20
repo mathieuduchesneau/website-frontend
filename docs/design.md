@@ -259,6 +259,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.markdown` | string | The page body, without front matter. Empty for `not_found` |
 | `page.translation_url` | string or `None` | For `not_found`: the page in the other language, if it exists |
+| `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
 
 Rules:
 
@@ -275,6 +276,7 @@ Current fields are `type`, `scope` and `title`. Every page is public; a non-publ
 scope: public
 type: blog
 title: Giving MLflow a guest user
+short_title: MLflow guest user
 description: How a read-only guest account lets visitors explore an MLflow server.
 image: /assets/png/mlflow-guest-cover.png
 image_alt: The experiments page, seen as the guest user
@@ -284,6 +286,17 @@ updated: 2026-12-22
 ```
 
 The backend resolves `image` to an absolute URL and supplies its dimensions and type (read once from the file and cached).
+
+`short_title` is a shorter form of the title, for places with little room, such as breadcrumbs. When absent, `title` is used.
+
+**Breadcrumbs.** The backend derives `page.breadcrumbs` from the content tree through the content source (section 3.4), for every kind of page, not only articles:
+
+- an entry exists for each ancestor directory that has a page (`index.md`) in the same language; directories without a page are skipped;
+- labels come from each page's `short_title`, or `title`, in the page's language;
+- the home page is not an ancestor (it is a sibling of the top-level sections), so it does not appear;
+- a page with no ancestor (`/en/home`, `/en/blog`) has an empty list.
+
+The template decides the presentation: markup, separators, styling and the JSON-LD `BreadcrumbList`.
 
 ### 6.4 Template sketch
 
@@ -333,6 +346,15 @@ The backend resolves `image` to an absolute URL and supplies its dimensions and 
 <body>
   <header>{# site name, navigation (links to __GRAFANA_URL__, __MLFLOW_URL__), language switch: real links #}</header>
   <main>
+    {% if page.breadcrumbs %}
+    <nav aria-label="{{ t.breadcrumb }}">
+      <ol>
+        {% for c in page.breadcrumbs %}
+        <li>{% if loop.last %}<span aria-current="page">{{ c.label }}</span>{% else %}<a href="{{ c.url }}">{{ c.label }}</a>{% endif %}</li>
+        {% endfor %}
+      </ol>
+    </nav>
+    {% endif %}
     {% if page.kind == "page" %}
     <article id="article"></article>
     <noscript id="page-markdown">{{ page.markdown }}</noscript>
@@ -453,7 +475,7 @@ Each lives inside the page's island and calls the API. None changes the URL.
 
 ### 8.5 Interface strings
 
-Interface strings (navigation labels, the language switch, error page text, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the island. The backend's locale files retire.
+Interface strings (navigation labels, the breadcrumb label, the language switch, error page text, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the island. The backend's locale files retire.
 
 ### 8.6 Budget
 
@@ -545,7 +567,8 @@ Requirements the template and the backend meet together:
   - `hreflang` for every language of the page plus `x-default`;
   - Open Graph: `og:type`, `og:title`, `og:description`, `og:url`, `og:site_name`, `og:locale` (`en_CA`, `fr_CA`), `og:locale:alternate`, and `og:image` with `:width`, `:height`, `:alt`, `:type`;
   - `twitter:card` (`summary_large_image`);
-  - JSON-LD `BlogPosting` for articles only, with headline, dates, author and image.
+  - JSON-LD `BlogPosting` for articles only, with headline, dates, author and image;
+  - JSON-LD `BreadcrumbList` when the page has breadcrumbs, so search results show the path by title.
 - **Attribute syntax:** double quotes, `property="og:…"`. Metadata sits early in `<head>`.
 - **Preview images:** 1200×630, PNG or JPEG, under 300 KB, absolute HTTPS URL, a new URL when the image changes (fetchers cache by URL). No SVG.
 - **`sitemap.xml`:** lists every page in both languages with its alternates and `lastmod` (section 3.4). `robots.txt` points to it.
