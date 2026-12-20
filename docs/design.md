@@ -24,7 +24,7 @@ Every page is a real document with a clean URL. Each page response already conta
 4. **Previews and search.** Link previews (LinkedIn, Teams, Slack, Discord, Messages, ...) show a title, description and image. Search engines and AI assistants can read the article text.
 5. **Small and fast.** Initial JavaScript stays within a size budget enforced in CI. Heavy features (the editor, math rendering) load only where they are used.
 6. **Clear ownership.** The backend can change without touching presentation, and the frontend can change without touching the backend, within a versioned contract.
-7. **Every screen size.** One HTML document per page, adapted to the screen by CSS alone, designed for phones first (section 8.7). The backend never detects devices, and no layout is decided by JavaScript.
+7. **Every screen size.** Phones and desktops are equally important. One HTML document per page, adapted to the screen by CSS alone (section 8.7). The backend never detects devices, and the page layout is not decided by JavaScript.
 
 ### Non-goals
 
@@ -401,7 +401,6 @@ The template decides the presentation: markup, separators, styling and the JSON-
     {% endif %}
     {% endif %}
   </main>
-  <aside id="chat"></aside>
   <footer>
     © {{ site.year }} {{ site.name }}
     {# links to Google Scholar, GitHub and LinkedIn (also JSON-LD sameAs) #}
@@ -441,7 +440,6 @@ A constant inline script (under 1 KB) sits at the top of `<head>`, before any ot
 - **State:** the time of the first failure and the attempt count are kept in `sessionStorage`, per tab. A new cycle starts only once the previous one is over 30 s old, so a permanently broken file cannot cause a reload loop. Without `sessionStorage`, the script skips the retries and shows the markdown at once.
 - **Lazily loaded files:** a failed dynamic `import()` fires no element event. The island listens for Vite's `vite:preloadError` event (fired for failed dynamic imports and their stylesheets) and applies the same schedule and state; when it gives up, the feature degrades (for example, math stays as source).
 - **Known gap:** a lazy import can fail long after the page loaded, for example when writer mode is entered in a tab opened before a release. The automatic reload then discards unsaved state on the page. The shared asset store (section 3.3) closes this gap, since the tab's files remain available. Once it exists, a later failure can show a notice offering a reload instead of reloading automatically.
-- **Chat state:** the same script restores the chat's open or closed state from `sessionStorage` onto the `<html>` element before the first paint, so the chat never appears in one state and then switches (section 8.4).
 - **Security:** the script is allowed by its hash only (section 9.2). No other inline script runs.
 
 The detection, hash and loop-guard behaviour was verified in Chromium, Firefox and WebKit in December 2026, with a 404 on the entry script and on a static import, a wrong MIME type, and the production policy plus the hash.
@@ -507,7 +505,7 @@ A test corpus of the current pages, rendered by the old and the new renderer, is
 
 Except the chat, each lives inside the article's island and calls the API. None changes the URL.
 
-- **Chat:** a second island, mounted on its own element in the frame (`<aside id="chat">`), outside the article, present on every page. It starts closed on narrow screens and open on wide ones; once the reader opens or closes it, that choice holds for the rest of the visit (section 7.1). Its code loads after the article when it starts open, otherwise when the reader opens it. On narrow screens it opens full screen; on wide screens it floats and stays clear of the footer. It calls the chatbot application directly, at the configured origin (section 3.7), with no proxy through the backend. The chatbot is public by design and is a separate application. Consequences:
+- **Chat:** a second island, outside the article. It is not part of the page's HTML: the script creates its element after the article is displayed, so clients without JavaScript, crawlers and reader modes never see it. It appears once, directly in its final state: closed on narrow screens and open on wide ones by default, then as the reader last left it during the visit. Its conversation code loads when it is open. On narrow screens it opens full screen; on wide screens it floats and stays clear of the footer. It calls the chatbot application directly, at the configured origin (section 3.7), with no proxy through the backend. The chatbot is public by design and is a separate application. Consequences:
   - the chatbot answers with `Access-Control-Allow-Origin` for the site's origin (its responsibility);
   - it speaks the standard OpenAI-compatible Chat Completions API (`POST /v1/chat/completions`, streamed as server-sent events), so any compliant chatbot implementation can replace another without a frontend change;
   - the conversation and the open or closed state are kept in `sessionStorage`, so they survive page loads within the visit;
@@ -528,7 +526,7 @@ CI fails when the initial JavaScript of a page exceeds **30 KB gzipped** (exclud
 
 ### 8.7 Screen sizes
 
-Styles are written for phones first, then extended for wider screens with media queries. The stylesheet loads in `<head>` before the first paint, so the right layout applies from the first frame. Components with distinct small-screen behaviour:
+Phones and desktops are equally important. Styles adapt with media queries; the stylesheet loads in `<head>` before the first paint, so the right layout applies from the first frame. Components with distinct small-screen behaviour:
 
 - **Navigation:** fits or collapses into a menu built without JavaScript (`<details>` or the `popover` attribute), so it works before and without the island.
 - **Breadcrumbs:** the parent only, as a back link, on narrow screens; the full trail on wide ones.
