@@ -10,6 +10,8 @@ The website becomes two cooperating parts:
 - **The backend** (FastAPI, Python) owns content and data. It resolves URLs, authorises actions, reads each page's markdown and metadata, and fills an HTML template with them. It never converts markdown to HTML.
 - **The frontend** (this repository: TypeScript, Preact, Vite) owns presentation. It provides that HTML template, the stylesheets and a small script that renders the markdown in the browser and adds the interactive features.
 
+**The frontend is the glue.** The backend is one application among others that the reader's browser talks to; it knows nothing about the others (the chatbot, the external services). The frontend connects them: its template links to them, its islands call them, and its security policy allows them, from configuration supplied at deployment (section 3.7).
+
 Every page is a real document with a clean URL. Each page response already contains the site's frame (header, navigation, language switch, footer), the page's metadata (for link previews and search engines) and its markdown (for the script, for clients that do not run JavaScript, and for agents). The article and the interactive features (comments, live updates, the writer mode, search) live in a client-side component mounted on the page: an "island".
 
 ## 2. Goals, non-goals and costs
@@ -42,7 +44,7 @@ Every page is a real document with a clean URL. Each page response already conta
 | Part | Owner | Produces |
 |---|---|---|
 | Backend | website | Page responses (template + data), the JSON API, `sitemap.xml`, `robots.txt` |
-| Frontend | website-frontend | The page template (`index.html`, Jinja), static files (JS, CSS, fonts, icons), the interface strings |
+| Frontend | website-frontend | The page template (`index.html`, Jinja), static files (JS, CSS, fonts, icons), the interface strings, and the links to other applications |
 | Contents | website-contents | Markdown pages with front matter, media |
 
 ### 3.2 Deployment unit
@@ -51,11 +53,12 @@ The backend and the frontend ship as two images that run side by side in one dep
 
 ```
 deployment unit "website"
-├── init step: "template"   frontend image; copies index.html into a shared scratch volume, then exits
+├── init step: "template"   frontend image; writes the configured index.html into a shared scratch volume, then exits
 ├── container: "backend"    backend image; reads the template from the shared volume
 └── container: "frontend"   frontend image; a static file server (nginx, unprivileged) for /static/
 ```
 
+- The init step fills the template's configuration placeholders (section 3.7) while copying it.
 - The init step runs to completion before both containers start, so the template is always present when the backend starts. The backend needs no retry logic.
 - The scratch volume lives and dies with the unit. Every new unit starts with the template of the frontend image it runs.
 - The backend serves no JavaScript or CSS. The reverse proxy sends `/static/` to the frontend container and everything else to the backend.
@@ -104,12 +107,27 @@ browser: island reads the markdown from <noscript>, renders the article into #ap
 | `WEBSITE_ORIGIN` | new | The site's origin, e.g. `https://example.com`; the source of every absolute URL (section 4) |
 | `WEBSITE_CONTENTS_DIR` | kept | The content files, until the content source moves to the database (section 3.4) |
 | `WEBSITE_BASE_DIR` | kept | Base for default paths |
-| `WEBSITE_SERVICES_*_URL` | kept | External service links, pending section 17 (question 5) |
 | `WEBSITE_FRONTEND_DIR`, `WEBSITE_TEMPLATES_DIR` | removed | Replaced by `WEBSITE_TEMPLATE_FILE` |
 | `WEBSITE_STATIC_DIR`, `WEBSITE_SERVE_STATIC` | removed | The frontend container serves `/static/` |
 | `WEBSITE_LOCALES_DIR` | removed | Interface strings move into the template (section 8.5) |
+| `WEBSITE_SERVICES_*_URL` | removed | Links to other applications belong to the frontend (section 3.7) |
 
 A boolean variable, if one is added, is parsed from its value (`true` or `false`), and any other value stops the backend at startup. Presence alone never enables a feature.
+
+### 3.7 Frontend configuration
+
+The same frontend image runs in every environment. What differs (the addresses of other applications) is supplied by the deployment as environment variables of the init step, which writes them into the template.
+
+| Variable | Placeholder | Used for |
+|---|---|---|
+| `CHATBOT_ORIGIN` | `__CHATBOT_ORIGIN__` | The chat island's endpoint and the `connect-src` directive (sections 8.4, 9.2) |
+| `GRAFANA_URL` | `__GRAFANA_URL__` | Navigation link |
+| `MLFLOW_URL` | `__MLFLOW_URL__` | Navigation link |
+
+- **Explicit list:** only the placeholders listed here are replaced. A listed variable that is missing stops the init step.
+- **Validation:** each value is checked before it is written: an origin is `https://host` with an optional port; a URL is an absolute `https` URL without quotes, spaces or angle brackets. An invalid value stops the init step, so the unit never becomes ready and the previous version keeps serving.
+- **Order:** placeholders are replaced before the backend compiles the template. They use no Jinja syntax, and the recovery script contains none, so its hash is unaffected.
+- Adding an application is a frontend change: a placeholder, its validation, and its use in the template or an island.
 
 ## 4. URLs
 
@@ -220,7 +238,6 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 |---|---|---|
 | `site.origin` | string | `https://example.com` |
 | `site.name` | string | `Mathieu Duchesneau` |
-| `site.links` | list of `{name, url}` | External services shown in navigation |
 | `site.backend_version` | string | `0.4.0` |
 
 **`page`**
@@ -311,7 +328,7 @@ The backend resolves `image` to an absolute URL and supplies its dimensions and 
   <script type="module" src="/src/main.ts"></script>
 </head>
 <body>
-  <header>{# site name, navigation (site.links), language switch: real links #}</header>
+  <header>{# site name, navigation (links to __GRAFANA_URL__, __MLFLOW_URL__), language switch: real links #}</header>
   <main>
     {% if page.kind == "page" %}
     <div id="app"></div>
@@ -419,6 +436,11 @@ A test corpus of the current pages, rendered by the old and the new renderer, is
 
 Each lives inside the page's island and calls the API. None changes the URL.
 
+- **Chat:** a second island, mounted on its own element in the frame (`<aside id="chat">`), outside the article, present on every page. Its code loads when the reader opens it. It calls the chatbot application directly, at the configured origin (section 3.7), with no proxy through the backend. The chatbot is public by design and is a separate application. Consequences:
+  - the chatbot answers with `Access-Control-Allow-Origin` for the site's origin (its responsibility);
+  - its API is an interface of the frontend, versioned like the template contract: a chatbot change that breaks it is a major change for the chat island;
+  - the conversation is kept in `sessionStorage`, so it survives page loads.
+
 - **Search:** an overlay; results come from `GET /api/search` (section 10).
 - **Writer mode:** a toggle on the page. Collaborative editing on the markdown text (CodeMirror, Yjs), loaded only when the mode is entered.
 - **Comments and live updates:** loaded after the article is displayed. A live connection (WebSocket) opens after the page has loaded and closes on `pagehide`, so that the browser's back/forward cache keeps working.
@@ -452,7 +474,7 @@ style-src-elem 'self';
 style-src-attr 'unsafe-inline';
 img-src 'self' data:;
 font-src 'self';
-connect-src 'self';
+connect-src 'self' __CHATBOT_ORIGIN__;
 form-action 'self';
 object-src 'none';
 base-uri 'none'
@@ -467,6 +489,7 @@ frame-ancestors 'none'
 A browser enforces every policy it receives, so the header contains **only** `frame-ancestors`. Adding `script-src` or `default-src` to it would block the recovery script despite its hash. A test enforces this.
 
 - **Style attributes** (`style-src-attr 'unsafe-inline'`): KaTeX output and existing raw HTML in the contents use `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
+- **Connections:** the site and the chatbot (section 8.4). The chatbot's origin is a placeholder filled at deployment (section 3.7).
 - **Images:** the site and, once media move, the object storage origin. No arbitrary `https:` origins, so raw HTML cannot load third-party tracking images.
 - **Fonts:** Vite's `assetsInlineLimit` is set to `0`, so no asset becomes a `data:` URL.
 - **Inline scripts:** only the recovery script, by its hash. `'unsafe-hashes'` and `'strict-dynamic'` are not used (`'strict-dynamic'` would disable `'self'`).
@@ -541,6 +564,7 @@ Content media move to object storage later.
 | Island failure | With a renderer error, the markdown is still visible |
 | Skew recovery | With the entry script returning `404` once, the page reloads and renders. With it always missing, the page shows the markdown within 5 s and stops reloading. A failed lazy import follows the same schedule. No policy violation is logged |
 | Header policy | Page responses carry a header policy containing only `frame-ancestors` |
+| Frontend configuration | The init step fills every placeholder, and fails on a missing or invalid value |
 
 ## 15. Development
 
@@ -568,6 +592,5 @@ Content media move to object storage later.
 2. **A site-wide default preview image:** which design?
 3. **Writer mode:** should the device remember the toggle per page (local storage)? The default is no.
 4. **Syntax highlighting:** wanted, and if so, for which languages?
-5. **The external service links in navigation** (`site.links`): keep them configured by the backend, or move them into the frontend?
-6. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
-7. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
+5. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
+6. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
