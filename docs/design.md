@@ -628,7 +628,7 @@ Version 1 is small; it grows with the features.
 | Endpoint | Purpose | Notes |
 |---|---|---|
 | `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
-| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4). Takes markdown (at most 256 KB), returns sanitised HTML from the renderer of section 7.1, in the vocabulary of section 6.5. Renders in a worker thread with a timeout. Rate-limited per user |
+| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4). Takes markdown (at most 256 KB), returns sanitised HTML from the renderer of section 7.1, in the vocabulary of section 6.5. Renders in a separate worker process, which is terminated after a timeout (a Python thread cannot be stopped). Rate-limited per user |
 
 Later: comments, sessions, live updates and collaborative editing (WebSocket). The API is covered by the contract version (section 6.1): a breaking change to it is a major contract change.
 
