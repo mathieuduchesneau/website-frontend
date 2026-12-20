@@ -85,7 +85,7 @@ Rules:
 
 ### 3.4 Content source
 
-The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.alternates`, `sitemap.xml` and `/api/search` use only this interface.
+The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.languages`, `sitemap.xml` and `/api/search` use only this interface.
 
 - **Today:** the markdown files, indexed in memory at startup and rebuilt when git-sync switches to a new revision (the backend checks the `current` link's target at most every few seconds). The rebuild happens off the request path; requests keep using the previous index until the new one is complete.
 - **Media** (`/assets/`, and the image dimensions of section 6.3) are read from the same content tree, outside this interface, until they move to object storage (section 13).
@@ -177,7 +177,7 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 | Path without language, page exists in either language | `307` to the preferred language | n/a |
 | Path not in normal form, page exists | `307` to the normal form | n/a |
 | Path longer than 256 characters or deeper than 5 segments | `404` | `page.kind = "not_found"` |
-| Page missing, translation exists | `404` | `page.kind = "not_found"`, with a link to the translation |
+| Page missing, translation exists | `404` | `page.kind = "not_found"`, with links to the languages where the page exists |
 | Page missing (with or without language in the path) | `404` | `page.kind = "not_found"` |
 
 - The redirect always uses the language preferred by `Accept-Language`, even when the page exists only in the other language. The reader then receives the `404` with a link to the translation, and chooses.
@@ -274,7 +274,6 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.path` | string | Path without language, e.g. `blog/post` |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
 | `page.default_url` | string | The URL without language (`https://example.com/blog/post`), used for `hreflang="x-default"`: it redirects by language |
-| `page.alternates` | list of `{lang, url}` | Every language in which the page exists, itself included |
 | `page.type` | string | From front matter (`blog`, ...); `website` when absent. The template maps it to `og:type` (`article` or `website`) |
 | `page.title` | string | From front matter. For `not_found`, empty: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
@@ -282,8 +281,7 @@ The backend passes data only. All markup, including every `<meta>` tag and the s
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.markdown` | string | The page body, without front matter. Empty for `not_found` |
-| `page.translation_url` | string or `None` | For `not_found`: the page in the other language, if it exists |
-| `page.switch_url` | string | The same path in the other language, whether or not that page exists, for the language switch. A missing translation leads to the `404` with a link back, as today |
+| `page.languages` | list of `{lang, url, exists, current}` | One entry per supported language, in a fixed order: the same path in that language, whether the page exists there, and whether it is the requested language. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
 
 Rules:
@@ -344,8 +342,8 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <meta name="description" content="{{ page.description or t.site_description }}">
   <link rel="canonical" href="{{ page.url }}" vite-ignore>
   <link rel="alternate" type="text/markdown" href="{{ page.url }}" vite-ignore>
-  {% for alt in page.alternates %}
-  <link rel="alternate" hreflang="{{ alt.lang }}" href="{{ alt.url }}" vite-ignore>
+  {% for l in page.languages | selectattr("exists") %}
+  <link rel="alternate" hreflang="{{ l.lang }}" href="{{ l.url }}" vite-ignore>
   {% endfor %}
   <link rel="alternate" hreflang="x-default" href="{{ page.default_url }}" vite-ignore>
   <meta property="og:type" content="{{ 'article' if page.type == 'blog' else 'website' }}">
@@ -374,7 +372,12 @@ The template decides the presentation: markup, separators, styling and the JSON-
 <body>
   <header>
     {# real links: site name (home), Blog, __GRAFANA_URL__, __MLFLOW_URL__ #}
-    <a href="{{ page.switch_url }}" hreflang="{{ t.other_lang }}" lang="{{ t.other_lang }}">{{ t.switch_language }}</a>
+    <nav aria-label="{{ t.languages }}">
+      {% for l in page.languages | rejectattr("current") %}
+      {% if l.exists %}<a href="{{ l.url }}" hreflang="{{ l.lang }}" lang="{{ l.lang }}">{{ l.lang }}</a>
+      {% else %}<span aria-disabled="true" lang="{{ l.lang }}">{{ l.lang }}</span>{% endif %}
+      {% endfor %}
+    </nav>
   </header>
   <main>
     {% if page.breadcrumbs %}
@@ -390,10 +393,11 @@ The template decides the presentation: markup, separators, styling and the JSON-
     <article id="article"></article>
     <noscript id="page-markdown">{{ page.markdown }}</noscript>
     {% else %}
-    {% if page.translation_url %}
+    {% set elsewhere = page.languages | rejectattr("current") | selectattr("exists") | list %}
+    {% if elsewhere %}
     <h1>{{ t.translation_only_title }}</h1>
     <p>{{ t.translation_only_text }}</p>
-    <p><a href="{{ page.translation_url }}">{{ t.read_in_other_language }}</a></p>
+    <ul>{% for l in elsewhere %}<li><a href="{{ l.url }}" hreflang="{{ l.lang }}" lang="{{ l.lang }}">{{ t.read_in[l.lang] }}</a></li>{% endfor %}</ul>
     {% else %}
     <h1>{{ t.not_found_title }}</h1>
     <p>{{ t.not_found_text }}</p>
@@ -518,7 +522,7 @@ Except the chat, each lives inside the article's island and calls the API. None 
 
 ### 8.5 Interface strings
 
-Interface strings (navigation labels, the breadcrumb label, the language switch, the footer's labels, both error pages' titles, text and links, the chat's title, greeting, placeholder, button, error and "not available" texts, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the island. The backend's locale files retire.
+Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, both error pages' titles, text and links, the chat's title, greeting, placeholder, button, error and "not available" texts, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the island. The backend's locale files retire.
 
 ### 8.6 Budget
 
@@ -529,6 +533,7 @@ CI fails when the initial JavaScript of a page exceeds **30 KB gzipped** (exclud
 Phones and desktops are equally important. Styles adapt with media queries; the stylesheet loads in `<head>` before the first paint, so the right layout applies from the first frame. Components with distinct small-screen behaviour:
 
 - **Navigation:** fits or collapses into a menu built without JavaScript (`<details>` or the `popover` attribute), so it works before and without the island.
+- **Language switch:** every other supported language is listed; a language in which the page does not exist is shown greyed out and is not a link.
 - **Breadcrumbs:** the parent only, as a back link, on narrow screens; the full trail on wide ones.
 - **Chat:** full screen when open on narrow screens (section 8.4).
 - **Wide content** (code blocks, tables, equations): scrolls horizontally inside its own box; the page itself never scrolls sideways.
