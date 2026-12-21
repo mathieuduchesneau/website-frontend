@@ -112,7 +112,7 @@ browser ──GET /en/blog/post──▶ reverse proxy ──▶ backend
                                                  4. render the template with data
 browser ◀──── HTML: frame, <head> metadata, article ────┘
 browser ──GET /static/index-3f9a2c.js (cached)──▶ frontend container
-browser: the script enhances the article and mounts the interactive features
+browser: the script activates the article's controls and mounts the interactive features
 ```
 
 ### 3.6 Backend configuration
@@ -406,6 +406,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
     {% endif %}
     {% if page.kind == "page" %}
     <article id="article">{{ page.html | safe }}</article>
+    <span id="copy-label" hidden>{{ t.copy }}</span>
     {% else %}
     {% set elsewhere = page.languages | rejectattr("lang", "equalto", page.lang) | selectattr("exists") | list %}
     {% if elsewhere %}
@@ -429,6 +430,8 @@ The template decides the presentation: markup, separators, styling and the JSON-
 ```
 
 `strings` is the interface string catalogue (section 8.5). The build writes it into the template as a Jinja assignment (`{% set strings = {...} %}`) before the first use, so it is part of the template, not of the context.
+
+`copy-label` names the article's copy buttons (section 7.2). The renderer does not know the page's language, so the buttons carry no text and point to this translated label instead. Its identifier cannot collide with a heading's, which always starts with `h-`.
 
 ### 6.5 Renderer interface
 
@@ -458,7 +461,7 @@ The renderer is a small Node service in this repository (`renderer/`), built on 
 | CommonMark (paragraphs, lists, emphasis, links, images, block quotes, code, hard breaks, escapes) | markdown-it core, `commonmark` preset; raw HTML enabled (`html: true`) and sanitised afterwards (section 9.3) |
 | Tables (with column alignment), strikethrough | Core rules `table` and `strikethrough`, enabled on the `commonmark` preset (the default preset also enables automatic linking and typographic replacements, which are not wanted) |
 | Admonitions (`::: note`, `::: warning Title`, closed by `:::`) | `markdown-it-container`, from the markdown-it project, one container per type, rendered to the markup of section 7.2 |
-| Heading identifiers | `markdown-it-anchor`, with the slug rule of section 7.2 and no `tabindex` |
+| Heading identifiers and links | `markdown-it-anchor`, with the slug rule of section 7.2, no `tabindex`, and its `headerLink` permalink: the heading's text becomes a link to the heading |
 | Author attributes (`{target="_blank"}`, `{width="50%"}`, `{.name}`) | `markdown-it-attrs`, with an explicit list of allowed attributes; its default allows any attribute, including event handlers |
 | Math (`$…$`, `$$…$$`) | `@mdit/plugin-katex` with **KaTeX**: output `htmlAndMathml` (the typeset HTML, plus hidden MathML for assistive technologies and agents), `throwOnError: false`, `trust: false`, limits on macro expansion and sizes. A `$` followed by a digit or a space never opens math, so "$5 and $6" stays text; code is never read as math |
 | Syntax highlighting | **Shiki**, with a light and a dark theme emitted together as CSS variables, so the stylesheet switches between them |
@@ -475,15 +478,16 @@ The markup is internal to this repository: the renderer produces it and the styl
 | Content | Markup |
 |---|---|
 | Ordinary markdown | Standard HTML elements |
-| Headings | `id` by the rule below |
+| Headings | `<h2 id="h-why"><a class="heading-link" href="#h-why">Why</a></h2>`: `id` by the rule below, and the text as a link to the heading, so a reader can copy a heading's URL without JavaScript. A heading that already contains a link keeps its text as written, since links cannot be nested |
 | Admonitions | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, the current markup, for the types the contents use (note, tip, hint, important, attention, caution, warning, danger, error); bodies may contain any markdown, including lists and code |
 | Code in a known language | Shiki's `<pre class="shiki">`, with each token's colours as CSS variables for both themes |
 | Code without a language, or in an unknown one | `<pre><code>…</code></pre>` |
+| Every code block | Wrapped as `<div class="code"><button type="button" class="copy" aria-labelledby="copy-label" hidden></button>…the block…</div>`. The button has no text: the stylesheet draws its icon and the template's translated label names it (section 6.4). It stays hidden until the script reveals it (section 8.2), so a reader without JavaScript never sees a control that does nothing |
 | Math | KaTeX's `<span class="katex">`, typeset with KaTeX's stylesheet and fonts, plus hidden MathML; display math in `<span class="katex-display">`. Invalid TeX shows as its source, in red, with KaTeX's error message as a tooltip |
 | Tables with aligned columns, ordered lists not starting at 1 | `style="text-align:…"` on `th` and `td`; `start` on `ol` |
 | Author attributes and raw HTML | Kept within the sanitiser's allowlist (section 9.3) |
 
-The article needs no JavaScript to display: KaTeX and Shiki run on the server, and the browser receives HTML and CSS.
+The article needs no JavaScript to display: KaTeX and Shiki run on the server, and the browser receives HTML and CSS. **The renderer produces all of the article's markup**, including the elements the script later makes interactive; the script adds behaviour only and never builds markup in the article.
 
 **Heading identifiers are public URLs** (`/en/blog/post#h-why`), so their rule is stable, and changing it is a major change: `h-`, followed by the heading text lowercased, accents removed (`é` becomes `e`), and every run of other characters, apostrophes included, replaced by a single `-`, trimmed at both ends; a repeated identifier on the same page gets `-1`, `-2`, and so on. `À propos de l’infrastructure` gives `h-a-propos-de-l-infrastructure`.
 
@@ -498,7 +502,7 @@ The article needs no JavaScript to display: KaTeX and Shiki run on the server, a
 
 The article, math included, is in the HTML, so:
 
-- **clients without JavaScript** see the full rendered article inside the normal frame;
+- **clients without JavaScript** see the full rendered article inside the normal frame, with working heading links; the copy buttons stay hidden;
 - **agents and crawlers** read it as ordinary page content. In a live test (December 2026), ChatGPT's fetcher read page HTML without running JavaScript, claude.ai's browser rendered pages like a human, and a coding agent requested `text/markdown` (section 5.2); all of them receive the article;
 - **a script that fails to load** (version skew, a blocked file) or fails at run time never hides the article, the navigation or fragment links. The interactive features, the chat first among them, are restored by the recovery script (section 7.5).
 
@@ -527,7 +531,7 @@ Alternatives considered: pinning a visitor to one release (needs a version-aware
 
 ### 8.2 Script lifecycle
 
-1. **Enhance the article** in place, without changing its text: for example, an anchor link on each heading and a copy button on each code block.
+1. **Activate the article's controls.** The script reveals the copy buttons the renderer emitted (section 7.2) and handles their clicks with a single listener on the document, which copies the text of the clicked button's code block to the clipboard and marks the button `copied` for a moment. If the clipboard is unavailable, the buttons stay hidden. The script changes nothing else in the article; heading links are plain HTML and need no script.
 2. **Mount the interactive features** the page needs (section 8.4).
 
 The browser scrolls to `location.hash` by itself, since heading identifiers are in the HTML.
@@ -563,7 +567,7 @@ None changes the URL.
 
 ### 8.5 Interface strings
 
-Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, both error pages' titles, text and links, the chat's title, greeting, placeholder, button, error and "not available" texts, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the islands. The backend's locale files retire.
+Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, both error pages' titles, text and links, the chat's title, greeting, placeholder, button, error and "not available" texts, the copy button's label, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4) and into the islands. The backend's locale files retire.
 
 The backend handles languages only as codes (`en`, `fr`, ...). Everything shown to readers about a language belongs to the catalogue: its name (written in that language, such as "Français"), its `og:locale` value and the interface translations. A code that the catalogue lacks fails the backend's startup render, so a language is added completely or not at all: the code in the backend's supported list, the catalogue entries in the frontend, then the content.
 
@@ -632,9 +636,9 @@ A browser enforces every policy it receives, so the header contains **only** `fr
 
 The renderer sanitises **the whole rendered article**, not only the raw HTML the author wrote: plugins can produce attributes too (`markdown-it-attrs` would emit event handlers and `javascript:` links if it were not restricted). It uses **sanitize-html**, with an explicit allowlist derived from the markup of section 7.2 and the current contents.
 
-**Trusted fragments.** KaTeX's and Shiki's output needs markup that authors must never be allowed to write (`style` on any element, `svg` for some stretchy symbols). The renderer therefore:
+**Trusted fragments.** KaTeX's and Shiki's output, and the copy button of every code block, need markup that authors must never be allowed to write (`style` on any element, `svg` for some stretchy symbols, `button`). The renderer therefore:
 
-1. renders math and code into separate fragments, and leaves in their place a placeholder element carrying a random value generated for this render;
+1. renders math and code blocks (with their wrapper and copy button) into separate fragments, and leaves in their place a placeholder element carrying a random value generated for this render;
 2. sanitises the article with the allowlist, in which those placeholders are allowed and `style` and `svg` are not;
 3. replaces each placeholder with its fragment.
 
@@ -708,7 +712,7 @@ Content media move to object storage later.
 | Content corpus | The frontend's CI renders every page of website-contents with the renderer and compares the result with the committed output, so a dependency update or a dialect change that alters an article shows in its pull request. A reference page also exercises every row of section 7.2, code containing `$` and backticks, prose with dollar amounts, and invalid TeX |
 | Renderer interface | Both CIs test `POST /render` as described in section 6.5: the size limit (`413`), the time limit (`503`, then the next render succeeds), the heading identifier rule (section 7.2) |
 | One KaTeX | The frontend's CI fails if more than one version of `katex` is installed |
-| Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed, whether written as raw HTML or as author attributes; a `style` or `svg` written by an author is removed while KaTeX's and Shiki's survive; text resembling a placeholder stays text; the raw HTML patterns of the contents survive; `target` keeps its value and links gain `rel` |
+| Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed, whether written as raw HTML or as author attributes; a `style`, `svg` or `button` written by an author is removed while KaTeX's, Shiki's and the copy buttons survive; text resembling a placeholder stays text; the raw HTML patterns of the contents survive; `target` keeps its value and links gain `rel` |
 | Markup | Rendered fixtures pass an HTML validator |
 | Size budget | Section 8.6 |
 | Migration parity | The current pages, current site against renderer, before the switch (section 8.3) |
