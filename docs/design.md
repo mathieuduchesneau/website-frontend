@@ -156,7 +156,7 @@ Today the probes request `/en/home`, which ties the unit's health to one content
 
 | Container | Readiness | Liveness |
 |---|---|---|
-| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer answers with a matching interface version (section 6.5), and the content index is built. Rendering is not awaited: one page that fails to render must not keep the site from serving | `GET /healthz/live`: `200` while the process serves requests |
+| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer answers its health check (section 6.5), and the content index is built. Rendering is not awaited: one page that fails to render must not keep the site from serving | `GET /healthz/live`: `200` while the process serves requests |
 | frontend | `GET /healthz` on nginx: `200` | same |
 | renderer | Startup probe: a command in the container (`node /app/healthcheck.mjs`) that calls `GET /healthz` on localhost, since the kubelet cannot reach a localhost-only port | The same command |
 
@@ -175,7 +175,7 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 | `/sitemap.xml`, `/robots.txt` | backend | Generated |
 
 - Languages: `en`, `fr`. The preferred language is the supported language with the highest `q` in `Accept-Language`, ignoring region subtags (`fr-CA` counts as `fr`); `en` when none matches. A page and its translation share the same `{path}` under different languages (`/en/blog/post`, `/fr/blog/post`).
-- Fragments (`#section`, later `#comment-42`) address parts of a page. Heading identifiers are in the rendered HTML (section 6.5), so the browser scrolls to a fragment natively, without JavaScript.
+- Fragments (`#section`, later `#comment-42`) address parts of a page. Heading identifiers are in the rendered HTML (section 7.2), so the browser scrolls to a fragment natively, without JavaScript.
 - Pages answer `HEAD` like `GET`, without a body.
 - `/static/` is the frontend's prefix (Vite `base`), distinct from `/assets/`, which already serves content media.
 - The site's absolute URLs (canonical, Open Graph, sitemap) are built from a configured origin (`WEBSITE_ORIGIN`, section 3.6), never from the request's `Host` or `X-Forwarded-*` headers. The backend trusts forwarded headers only from the reverse proxy.
@@ -294,7 +294,6 @@ The backend passes data and the article rendered by the renderer only. All other
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for `not_found` |
-| `page.has_math` | boolean | The renderer's `has_math` for the page, so that the template loads KaTeX's stylesheet only where it is needed. `false` for `not_found` |
 | `page.languages` | list of `{lang, url, exists}` | One entry per supported language, in a fixed order: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
 
@@ -382,7 +381,6 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <title>{{ t.not_found_title }} · {{ site.name }}</title>
   <meta name="robots" content="noindex">
   {% endif %}
-  {% if page.has_math %}{# the build writes the hashed link to KaTeX's stylesheet here #}{% endif %}
   <meta name="chatbot-origin" content="__CHATBOT_ORIGIN__">
   <script type="module" src="/src/main.ts"></script>
 </head>
@@ -434,26 +432,20 @@ The template decides the presentation: markup, separators, styling and the JSON-
 
 ### 6.5 Renderer interface
 
-The backend talks to the renderer over HTTP inside the unit (section 3.2). The interface is part of the contract (section 11).
+The backend talks to the renderer over HTTP inside the unit (section 3.2), with one request:
 
-**`POST /render`**
+```http
+POST /render
+Content-Type: text/markdown; charset=utf-8
 
-```json
-{"markdown": "…the page body, without front matter…"}
+…the page body, without front matter…
 ```
 
-```json
-{"html": "…sanitised HTML…", "headings": [{"level": 2, "id": "h-why", "text": "Why"}], "has_math": true}
-```
+The response is the article as sanitised HTML (`text/html`), which the backend stores as is and passes to the template as `page.html`; it never parses or changes it.
 
-- `html` is the article, sanitised (section 9.3), ready for `page.html`. The backend stores it as is and never parses or changes it.
-- `headings` lists the headings with their identifiers, for a future table of contents and search results that link to a section.
-- `has_math` tells the template to load KaTeX's stylesheet (section 6.4).
-- **Limits:** a body over 512 KB answers `413`; a render that exceeds its time limit answers `503` (section 7.3); malformed requests answer `400`. Invalid markup in the markdown, such as invalid TeX, is never an error: it renders as visible source (section 7.2).
-
-**`GET /version`** returns `{"renderer": "1.4.0", "interface": "1.0"}`. At startup the backend refuses to become ready if the interface major differs from its own, like the template check of section 6.1.
-
-**Heading identifiers are public URLs** (`/en/blog/post#h-why`), so their rule is part of the interface: `h-`, followed by the heading text lowercased, accents removed (`é` becomes `e`), and every run of other characters, apostrophes included, replaced by a single `-`, trimmed at both ends; a repeated identifier on the same page gets `-1`, `-2`, and so on. `À propos de l’infrastructure` gives `h-a-propos-de-l-infrastructure`.
+- **Errors:** a body over 512 KB answers `413`; a render that exceeds its time limit answers `503` (section 7.3). Invalid markup in the markdown, such as invalid TeX, is never an error: it renders as visible source (section 7.2).
+- **No version negotiation.** The interface is markdown in, HTML out. The renderer and the template come from the same frontend release (section 3.2), so the template's contract check (section 6.1) covers the renderer too.
+- **`GET /healthz`** answers `200`, for the probe (section 3.8).
 
 ## 7. Rendering
 
@@ -466,7 +458,7 @@ The renderer is a small Node service in this repository (`renderer/`), built on 
 | CommonMark (paragraphs, lists, emphasis, links, images, block quotes, code, hard breaks, escapes) | markdown-it core, `commonmark` preset; raw HTML enabled (`html: true`) and sanitised afterwards (section 9.3) |
 | Tables (with column alignment), strikethrough | Core rules `table` and `strikethrough`, enabled on the `commonmark` preset (the default preset also enables automatic linking and typographic replacements, which are not wanted) |
 | Admonitions (`::: note`, `::: warning Title`, closed by `:::`) | `markdown-it-container`, from the markdown-it project, one container per type, rendered to the markup of section 7.2 |
-| Heading identifiers | `markdown-it-anchor`, with the slug rule of section 6.5 and no `tabindex` |
+| Heading identifiers | `markdown-it-anchor`, with the slug rule of section 7.2 and no `tabindex` |
 | Author attributes (`{target="_blank"}`, `{width="50%"}`, `{.name}`) | `markdown-it-attrs`, with an explicit list of allowed attributes; its default allows any attribute, including event handlers |
 | Math (`$…$`, `$$…$$`) | `@mdit/plugin-katex` with **KaTeX**: output `htmlAndMathml` (the typeset HTML, plus hidden MathML for assistive technologies and agents), `throwOnError: false`, `trust: false`, limits on macro expansion and sizes. A `$` followed by a digit or a space never opens math, so "$5 and $6" stays text; code is never read as math |
 | Syntax highlighting | **Shiki**, with a light and a dark theme emitted together as CSS variables, so the stylesheet switches between them |
@@ -483,7 +475,7 @@ The markup is internal to this repository: the renderer produces it and the styl
 | Content | Markup |
 |---|---|
 | Ordinary markdown | Standard HTML elements |
-| Headings | `id` by the rule of section 6.5 |
+| Headings | `id` by the rule below |
 | Admonitions | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, the current markup, for the types the contents use (note, tip, hint, important, attention, caution, warning, danger, error); bodies may contain any markdown, including lists and code |
 | Code in a known language | Shiki's `<pre class="shiki">`, with each token's colours as CSS variables for both themes |
 | Code without a language, or in an unknown one | `<pre><code>…</code></pre>` |
@@ -492,6 +484,8 @@ The markup is internal to this repository: the renderer produces it and the styl
 | Author attributes and raw HTML | Kept within the sanitiser's allowlist (section 9.3) |
 
 The article needs no JavaScript to display: KaTeX and Shiki run on the server, and the browser receives HTML and CSS.
+
+**Heading identifiers are public URLs** (`/en/blog/post#h-why`), so their rule is stable, and changing it is a major change: `h-`, followed by the heading text lowercased, accents removed (`é` becomes `e`), and every run of other characters, apostrophes included, replaced by a single `-`, trimmed at both ends; a repeated identifier on the same page gets `-1`, `-2`, and so on. `À propos de l’infrastructure` gives `h-a-propos-de-l-infrastructure`.
 
 ### 7.3 Process
 
@@ -549,7 +543,7 @@ Progressive enhancements, optional and harmless where unsupported:
 
 ### 8.3 Styling the article
 
-The frontend's stylesheets style the renderer's output (section 7.2): standard elements, the admonition markup, KaTeX's markup (KaTeX's own stylesheet and fonts, loaded only on pages with math), and Shiki's theme variables, switched by `prefers-color-scheme`. Headings get a `scroll-margin-top`, so that a fragment target is not hidden under a fixed header. The stylesheets are developed against the renderer's output for the real contents (section 15).
+The frontend's stylesheets style the renderer's output (section 7.2): standard elements, the admonition markup, KaTeX's markup (KaTeX's own stylesheet, 3.5 KB compressed, part of the site's stylesheet; its fonts are downloaded by the browser only on pages that use them), and Shiki's theme variables, switched by `prefers-color-scheme`. Headings get a `scroll-margin-top`, so that a fragment target is not hidden under a fixed header. The stylesheets are developed against the renderer's output for the real contents (section 15).
 
 Before the switch, the current pages rendered by the current site and by the renderer are compared as HTML trees, outside code and math, to catch anything the renderer changes or the sanitiser removes; the accepted differences are listed in the test.
 
@@ -670,7 +664,7 @@ Version 1 is small; it grows with the features.
 | Endpoint | Purpose | Notes |
 |---|---|---|
 | `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
-| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4) and rate-limited per user. The backend checks the caller, then forwards the markdown (at most 512 KB) to the renderer (section 6.5) and returns its `html` and `has_math`. The preview is therefore rendered exactly like the published page |
+| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4) and rate-limited per user. The backend checks the caller, then forwards the markdown (at most 512 KB) to the renderer (section 6.5) and returns its HTML. The preview is therefore rendered exactly like the published page |
 
 Later: comments, sessions, live updates and collaborative editing (WebSocket). The API is covered by the contract version (section 6.1): a breaking change to it is a major contract change.
 
@@ -680,7 +674,7 @@ FastAPI's interactive documentation is off in production (`WEBSITE_API_DOCS`, se
 
 ## 11. Versioning
 
-- **The contract** (template context, renderer interface and API) has its own version, `major.minor`, declared by the template (section 6.1) and reported by the renderer (section 6.5). The markdown dialect the renderer accepts is part of it: removing or changing a syntax the contents use is a major change.
+- **The contract** (template context, renderer interface and API) has its own version, `major.minor`, declared by the template (section 6.1); the renderer ships with the template (section 6.5). The markdown dialect the renderer accepts is part of it: removing or changing a syntax the contents use is a major change.
 - **Both packages** follow semantic versioning. A change of contract major is a major release of both. A compatible contract addition is a minor release of the side that adds it. A release with no interface change is a patch.
 - **The deployment** pins exact versions of the images: the backend's, and one tag for the frontend's two images (section 3.2). A pair is compatible when the backend supports the contract version declared by the template, which the backend checks at startup.
 
@@ -712,7 +706,7 @@ Content media move to object storage later.
 |---|---|
 | Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup. The hash in the page policy matches the inline script in the rendered output |
 | Content corpus | The frontend's CI renders every page of website-contents with the renderer and compares the result with the committed output, so a dependency update or a dialect change that alters an article shows in its pull request. A reference page also exercises every row of section 7.2, code containing `$` and backticks, prose with dollar amounts, and invalid TeX |
-| Renderer interface | Both CIs test `POST /render` and `GET /version` against the schema of section 6.5: limits (`413`), the time limit (`503`, then the next render succeeds), the heading identifier rule |
+| Renderer interface | Both CIs test `POST /render` as described in section 6.5: the size limit (`413`), the time limit (`503`, then the next render succeeds), the heading identifier rule (section 7.2) |
 | One KaTeX | The frontend's CI fails if more than one version of `katex` is installed |
 | Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed, whether written as raw HTML or as author attributes; a `style` or `svg` written by an author is removed while KaTeX's and Shiki's survive; text resembling a placeholder stays text; the raw HTML patterns of the contents survive; `target` keeps its value and links gain `rel` |
 | Markup | Rendered fixtures pass an HTML validator |
@@ -737,7 +731,7 @@ Content media move to object storage later.
 2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget); the renderer (section 7) with its interface, sanitiser and tests; the article stylesheets against the renderer's output; the chat island (replacing the current chat widget); then the visual design. Both images built on every release.
 3. **Backend:**
    - the content source interface (section 3.4): front matter with `python-frontmatter` and a pydantic model (section 6.3), the rendered HTML kept with the index;
-   - the renderer client (section 6.5), with the interface version check; markdown2, Pygments and latex2mathml leave the backend;
+   - the renderer client (section 6.5); markdown2, Pygments and latex2mathml leave the backend;
    - a page handler that fills the template with the version 1.0 context;
    - content negotiation, `sitemap.xml` and `robots.txt`;
    - the startup checks;
