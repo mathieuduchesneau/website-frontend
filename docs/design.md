@@ -7,10 +7,10 @@
 
 The website becomes two cooperating parts:
 
-- **The backend** (FastAPI, Python) owns content and data. It resolves URLs, authorises actions, reads each page's markdown and metadata, converts the markdown into sanitised HTML, and fills an HTML template with them.
-- **The frontend** (this repository: TypeScript, Preact, Vite) owns presentation. It provides that HTML template, the stylesheets, and a small script that enhances the page and adds the interactive features.
+- **The backend** (FastAPI, Python) owns content and data. It resolves URLs, authorises actions, reads each page's markdown and metadata, has the markdown rendered, and fills an HTML template with the result.
+- **The frontend** (this repository: TypeScript, Preact, Vite, Node) owns presentation. It provides that HTML template, the stylesheets, a small script that enhances the page and adds the interactive features, and **the renderer**: a service that converts markdown into sanitised HTML, running beside the backend and reachable by it alone (section 7).
 
-Converting markdown to HTML changes the format of the content, not its presentation: the HTML carries the structure the author wrote (headings, lists, code, emphasis), and how it looks is decided by the frontend's template and stylesheets, apart from the `style` attributes the content itself carries (section 6.5).
+Rendering happens on the server, but its code belongs to the frontend: the markup of an article and the stylesheets that style it live in the same repository and ship in the same release. The backend sends markdown and receives HTML; it never depends on what that HTML contains.
 
 **The frontend is the glue.** The backend is one application among others that the reader's browser talks to; it knows nothing about the others (the chatbot, the external services). The frontend connects them: its template links to them, its islands call them, and its security policy allows them, from configuration supplied at deployment (section 3.7).
 
@@ -20,12 +20,12 @@ Every page is a real document with a clean URL. Each page response contains the 
 
 ### Goals
 
-1. **One renderer, on the server.** The backend converts markdown to sanitised HTML. The writer mode's preview uses the same renderer through the API (section 10), so there is never a second renderer.
+1. **One renderer, on the server, owned by the frontend.** The renderer converts markdown to sanitised HTML for every page, and for the writer mode's preview through the backend's API (section 10), so there is never a second renderer. Math is typeset by KaTeX.
 2. **Clean URLs.** A path to a page plus an optional `#fragment`. No query strings and no actions (such as `/edit`) in URLs. A query string on a page request (tracking parameters on a shared link) is ignored and never appears in canonical URLs.
 3. **Real pages.** Every link is an ordinary page load. Back, forward, new tabs and bookmarks work natively.
 4. **Previews and search.** Link previews (LinkedIn, Teams, Slack, Discord, Messages, ...) show a title, description and image. Search engines and AI assistants read the article text in the HTML.
 5. **Small and fast.** The article needs no JavaScript. Initial JavaScript stays within a size budget enforced in CI, and heavy features (the editor) load only where they are used.
-6. **Clear ownership.** The backend can change without touching presentation, and the frontend can change without touching the backend, within a versioned contract that includes the vocabulary of the rendered HTML (section 6.5).
+6. **Clear ownership.** The backend can change without touching presentation, and the frontend can change without touching the backend, within a versioned contract: the template context, the renderer interface and the API (section 11). Changing the markdown renderer, the syntax highlighter or KaTeX is a frontend release.
 7. **Every screen size.** Phones and desktops are equally important. One HTML document per page, adapted to the screen by CSS alone (section 8.7). The backend never detects devices, and the page layout is not decided by JavaScript.
 
 ### Non-goals
@@ -37,8 +37,9 @@ Every page is a real document with a clean URL. Each page response contains the 
 ### Accepted costs
 
 - **Two release pipelines and a version pair** to manage, for a site with one author. This buys independent ownership of the two parts.
-- **The rendered HTML is part of the contract.** The frontend's stylesheets depend on the markup the backend's renderer emits, including the syntax highlighter's class names (section 6.5). A change of renderer or highlighter is a contract change.
-- **The writer mode's preview depends on the backend.** Each preview is an API call (section 10), so it needs the network: tens of milliseconds for a typical page, a few hundred for a very long one.
+- **A Node runtime on the server.** The renderer is a Node process in the deployment unit: about 100 MB of memory at rest and up to about 200 MB after rendering (measured December 2026), and a JavaScript dependency tree with a faster security-release cadence than the backend's. Renovate keeps it current. This buys KaTeX's typesetting with no JavaScript in the reader's browser and none inside the backend.
+- **The content's markdown dialect is owned by the frontend.** Authors write the syntax the renderer understands (section 7.1); a change to it is a major contract change, and the frontend's CI renders the whole content to catch breakage (section 14).
+- **The writer mode's preview depends on the backend.** Each preview is an API call (section 10), so it needs the network: a few milliseconds of rendering plus the round trip.
 
 ## 3. Architecture
 
@@ -47,20 +48,26 @@ Every page is a real document with a clean URL. Each page response contains the 
 | Part | Owner | Produces |
 |---|---|---|
 | Backend | website | Page responses (template + data + rendered article), content media (`/assets/`), the JSON API, `sitemap.xml`, `robots.txt`, health endpoints |
-| Frontend | website-frontend | The page template (`index.html`, Jinja), static files (JS, CSS, fonts, icons), the interface strings, and the links to other applications |
+| Frontend | website-frontend | The page template (`index.html`, Jinja), static files (JS, CSS, fonts, icons), the interface strings, the links to other applications, and the renderer (markdown to sanitised HTML) |
 | Contents | website-contents | Markdown pages with front matter, media |
 
 ### 3.2 Deployment unit
 
-The backend and the frontend ship as two images that run side by side in one deployment unit (a Kubernetes pod), as peers:
+The backend repository builds one image. The frontend repository builds two from the same build, with the same version tag: **frontend** (nginx, the static files and the template) and **renderer** (Node and the renderer). They run side by side in one deployment unit (a Kubernetes pod):
 
 ```
 deployment unit "website"
 ├── init step: "template"   frontend image; writes the configured index.html into a shared scratch volume, then exits
 ├── sidecar:   "git-sync"   pulls website-contents every 30 s into a shared content volume
-├── container: "backend"    backend image; reads the template and the content volume
+├── sidecar:   "renderer"   renderer image; markdown to sanitised HTML, listening on 127.0.0.1 only
+├── container: "backend"    backend image; reads the template and the content volume, calls the renderer
 └── container: "frontend"   frontend image; a static file server (nginx, unprivileged) for /static/
 ```
+
+- **The renderer is reachable by the backend alone.** The containers of a unit share one network namespace, and the renderer listens on `127.0.0.1`, so only processes inside the unit can reach it: not other units, not the reverse proxy, not the internet. The renderer performs no authentication; reaching it at all means being the backend, which enforces access control (section 9.4). The unit's network policy admits only the reverse proxy, as a second layer.
+- **The internet never talks to Node.** The public parts are the backend and nginx, which serves only files. The renderer, its dependencies and their advisories stay behind the backend.
+- **The deployment pins the same frontend tag for the init step, the renderer and the frontend container**, so the template, the stylesheets and the renderer that produces the markup they style always come from one release.
+- The renderer is a native sidecar: it starts, and passes its startup probe, before the backend starts (section 3.8).
 
 - **git-sync** (a native sidecar, as today) publishes each new revision by switching a `current` symbolic link to a complete checkout, so the backend never sees a half-written tree. The backend rebuilds its content index when that link changes (section 3.4).
 - The init step fills the template's configuration placeholders (section 3.7) while copying it.
@@ -78,7 +85,7 @@ Static file names are hashed, so a page always asks for the exact files of the b
 
 Rules:
 
-1. **A skewed page stays readable, and recovers its features.** The article and the frame are in the HTML, so a missing file never hides content. A small inline script reloads the page until the page and its files match, so the chat and the other features come back (section 7.3); lazily loaded files recover as described in section 8.2.
+1. **A skewed page stays readable, and recovers its features.** The article and the frame are in the HTML, so a missing file never hides content. A small inline script reloads the page until the page and its files match, so the chat and the other features come back (section 7.5); lazily loaded files recover as described in section 8.2.
 2. **The `ETag` of a page is a hash of the response body.** Anything that changes the page (the content, a translation added, an ancestor's title, the template, a renderer or dependency update) changes the `ETag`, so browsers fetch the new page. Computing it is cheap, since the article HTML is cached.
 3. **Rollouts add the new unit before removing the old one**, and the new unit receives traffic only once ready (section 3.8).
 
@@ -89,7 +96,8 @@ Rules:
 The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.languages`, `sitemap.xml` and `/api/search` use only this interface.
 
 - **Today:** the markdown files, indexed in memory at startup and rebuilt when git-sync switches to a new revision (the backend checks the `current` link's target at most every few seconds). The rebuild happens off the request path; requests keep using the previous index until the new one is complete.
-- **Rendered HTML** is produced during the index rebuild, off the request path, and kept with the index; a page is rendered once per content revision and process, never on a request. Rendering is CPU-bound, so it runs outside the server's event loop (in a thread).
+- **Rendered HTML** is produced during the index rebuild, off the request path: the backend sends each new or changed page's body to the renderer (section 6.5) and keeps the result with the index, keyed by a hash of the body. A page is rendered once per content change and unit, never on a reader's request. The new index replaces the old one only once every page is rendered.
+- **When the renderer fails** during a rebuild, the backend keeps the previous index and retries on the next check; readers keep receiving the previous version of the changed pages. At startup there is no previous index, so the unit becomes ready only after the first complete render (section 3.8).
 - **Media** (`/assets/`, and the image dimensions of section 6.3) are read from the same content tree, outside this interface, until they move to object storage (section 13).
 - **Later:** the database. Replacing the source changes no URL, response or template variable.
 - **`sitemap.xml`** is generated from the interface, kept in memory, rebuilt when content changes, and served with an `ETag`. `lastmod` comes from each page's `updated` value, never from the current date.
@@ -100,7 +108,7 @@ The backend reads content through a single interface: list the pages (language, 
 browser ──GET /en/blog/post──▶ reverse proxy ──▶ backend
                                                  1. resolve path
                                                  2. read markdown + front matter
-                                                 3. render and sanitise the markdown (cached)
+                                                 3. take the article HTML from the index (rendered by the renderer at rebuild)
                                                  4. render the template with data
 browser ◀──── HTML: frame, <head> metadata, article ────┘
 browser ──GET /static/index-3f9a2c.js (cached)──▶ frontend container
@@ -113,6 +121,7 @@ browser: the script enhances the article and mounts the interactive features
 |---|---|---|
 | `WEBSITE_TEMPLATE_FILE` | new | Path of the built template, e.g. `/template/index.html` in the deployment unit. The backend refuses to start if it is missing |
 | `WEBSITE_ORIGIN` | new | The site's origin, e.g. `https://example.com`; the source of every absolute URL (section 4) |
+| `WEBSITE_RENDERER_URL` | new | The renderer's address inside the unit, e.g. `http://127.0.0.1:9000` |
 | `WEBSITE_CONTENTS_DIR` | kept | The content files, until the content source moves to the database (section 3.4) |
 | `WEBSITE_BASE_DIR` | kept | Base for default paths |
 | `WORKERS`, `HOST`, `PORT` | kept | Server process settings |
@@ -147,8 +156,9 @@ Today the probes request `/en/home`, which ties the unit's health to one content
 
 | Container | Readiness | Liveness |
 |---|---|---|
-| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1) and the content index is built | `GET /healthz/live`: `200` while the process serves requests |
+| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer's interface version matches (section 6.5), and the content index is built and rendered | `GET /healthz/live`: `200` while the process serves requests |
 | frontend | `GET /healthz` on nginx: `200` | same |
+| renderer | Startup probe: a command in the container (`node /app/healthcheck.mjs`) that calls `GET /healthz` on localhost, since the kubelet cannot reach a localhost-only port | The same command |
 
 The health paths are not pages: they are excluded from the sitemap and from the page route, and carry `Cache-Control: no-store`.
 
@@ -251,13 +261,13 @@ Rules for writing the template so that Vite leaves Jinja intact:
 
 A unit that fails either check never becomes ready, so a rollout stops and the previous version keeps serving.
 
-The backend passes data and the rendered article only. All other markup, including every `<meta>` tag and the site's frame, belongs to the template.
+The backend passes data and the article rendered by the renderer only. All other markup, including every `<meta>` tag and the site's frame, belongs to the template.
 
 ### 6.2 Context, contract version 1.0
 
 - Every key is always present. Optional values are `None`, never absent, so that tests such as `{% if page.image %}` work under `StrictUndefined`.
 - All URLs are absolute unless stated.
-- All text is plain text; the template escapes it. The one exception is `page.html`, which is sanitised HTML (section 9.3).
+- All text is plain text; the template escapes it. The one exception is `page.html`, which is sanitised HTML from the renderer (section 9.3).
 
 **`site`** (the same on every page)
 
@@ -282,7 +292,8 @@ The backend passes data and the rendered article only. All other markup, includi
 | `page.image` | `{url, alt, width, height, type}` or `None` | From front matter; absolute URL |
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
-| `page.html` | string | The page body rendered to sanitised HTML, in the vocabulary of section 6.5. Empty for `not_found` |
+| `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for `not_found` |
+| `page.has_math` | boolean | The renderer's `has_math` for the page, so that the template loads KaTeX's stylesheet only where it is needed. `false` for `not_found` |
 | `page.languages` | list of `{lang, url, exists}` | One entry per supported language, in a fixed order: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
 
@@ -290,7 +301,7 @@ Rules:
 
 - The interface strings (navigation labels, the language switch, error page text) are not part of the context. They live in the frontend (section 8.5).
 - Adding an optional variable is a minor change. Removing, renaming or changing the meaning of a variable is a major change.
-- The frontend repository holds fixture contexts: one per `page.kind`, both languages, with and without optional values. Their `page.html` values come from the backend's reference rendering (section 6.5). CI renders the template against each fixture under `StrictUndefined`.
+- The frontend repository holds fixture contexts: one per `page.kind`, both languages, with and without optional values. Their `page.html` values are produced by this repository's renderer. CI renders the template against each fixture under `StrictUndefined`.
 
 ### 6.3 Front matter
 
@@ -309,6 +320,8 @@ published: 2026-12-20
 updated: 2026-12-22
 ---
 ```
+
+**Parsing.** The backend separates the front matter from the body with `python-frontmatter` (YAML through PyYAML's safe loader) and validates it with a pydantic model, which rejects unknown values with an error naming the file and catches YAML's implicit conversions (`no` read as `false`, a bare date read as a date). The renderer receives the body only. When content moves to the database, the same model validates the stored metadata, and only the file loader of section 3.4 knows about front matter.
 
 The backend resolves `image` to an absolute URL and supplies its dimensions and type (read once from the file and cached).
 
@@ -334,7 +347,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
 <html lang="{{ page.lang }}">
 <head>
   <meta charset="utf-8">
-  {# The build writes the page policy and the recovery script here (sections 7.3 and 9.2). #}
+  {# The build writes the page policy and the recovery script here (sections 7.5 and 9.2). #}
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-…'; …; connect-src 'self' __CHATBOT_ORIGIN__; …">
   <script>{% raw %}/* recovery script, minified, inserted by the build */{% endraw %}</script>
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -368,6 +381,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <title>{{ t.not_found_title }} · {{ site.name }}</title>
   <meta name="robots" content="noindex">
   {% endif %}
+  {% if page.has_math %}{# the build writes the hashed link to KaTeX's stylesheet here #}{% endif %}
   <meta name="chatbot-origin" content="__CHATBOT_ORIGIN__">
   <script type="module" src="/src/main.ts"></script>
 </head>
@@ -417,63 +431,83 @@ The template decides the presentation: markup, separators, styling and the JSON-
 
 `strings` is the interface string catalogue (section 8.5). The build writes it into the template as a Jinja assignment (`{% set strings = {...} %}`) before the first use, so it is part of the template, not of the context.
 
-### 6.5 Rendered HTML vocabulary
+### 6.5 Renderer interface
 
-`page.html` is part of the contract. The frontend's stylesheets rely on this markup, and only on this markup:
+The backend talks to the renderer over HTTP inside the unit (section 3.2). The interface is part of the contract (section 11).
 
-| Content | Markup |
-|---|---|
-| Ordinary markdown (headings, paragraphs, lists, emphasis, links, images, block quotes, tables, strikethrough, inline code) | Standard HTML elements |
-| Heading identifiers | `id="h-{slug}"` on each heading, the slug derived from the heading text; the prefix avoids collisions with page elements and `document` properties |
-| Admonitions (`!!! type`, `!!! type "Title"`, or `!!! type ""` for no title; body indented by four spaces) | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, the current markup, for every type: note, tip, hint, important, attention, caution, warning, danger, error. Bodies may contain any markdown, including lists and code |
-| Fenced code blocks in a known language | `<div class="codehilite"><pre><span></span><code>…</code></pre></div>`, with tokens wrapped in `<span class="{token}">` using **Pygments token classes** (`k` keyword, `nf` function name, `s2` string, ...) |
-| Code without a language, or indented | A bare `<pre><code>…</code></pre>`, with no wrapper and no token classes |
-| Code in a language Pygments does not know | `<pre><code class="language-{name}">…</code></pre>`, without token classes |
-| Math | MathML, rendered natively by browsers: `$$…$$` gives `<math display="block">` (inside the paragraph when it is not separated by blank lines), `$…$` gives `<math display="inline">`. A `$` followed by a digit or a space is never math, so "$5 and $6" stays text |
-| Tables with aligned columns, ordered lists not starting at 1 | `style="text-align:…"` on `th` and `td`; `start` on `ol` |
-| Attributes written by the author (`{target="_blank"}` after a link, `{width="50%"}` after an image, `{.name}` before a block) | The attribute on the element, within the sanitiser's allowlist (section 9.3); this covers what the contents previously needed raw HTML for |
-| Raw HTML written by the author | Kept as written, within the sanitiser's allowlist (section 9.3) |
+**`POST /render`**
 
-- **Pygments' class vocabulary** is stable and documented. The frontend's code colours are a stylesheet for these classes, generated from a Pygments style (`pygmentize -S <style> -f html`) or written for the token families; the current theme is the starting point.
-- **Reference rendering:** the backend's CI renders a reference page that exercises every row of this table (every admonition type, code in each language the content uses, code without a language and in an unknown language, code containing backticks and `$`, an aligned table, block and inline math, prose with dollar amounts, author attributes, the raw HTML patterns of the content) and publishes the result. The frontend uses it as a fixture to develop and test its stylesheets. A dependency update that changes the output fails the backend's comparison test before it reaches production.
-- **Versioning:** a change to this vocabulary, such as another syntax highlighter or a different admonition markup, is a major contract change (section 11).
+```json
+{"markdown": "…the page body, without front matter…"}
+```
+
+```json
+{"html": "…sanitised HTML…", "headings": [{"level": 2, "id": "h-why", "text": "Why"}], "has_math": true}
+```
+
+- `html` is the article, sanitised (section 9.3), ready for `page.html`. The backend stores it as is and never parses or changes it.
+- `headings` lists the headings with their identifiers, for a future table of contents and search results that link to a section.
+- `has_math` tells the template to load KaTeX's stylesheet (section 6.4).
+- **Limits:** a body over 512 KB answers `413`; a render that exceeds its time limit answers `503` (section 7.3); malformed requests answer `400`. Invalid markup in the markdown, such as invalid TeX, is never an error: it renders as visible source (section 7.2).
+
+**`GET /version`** returns `{"renderer": "1.4.0", "interface": "1.0"}`. At startup the backend refuses to become ready if the interface major differs from its own, like the template check of section 6.1.
+
+**Heading identifiers are public URLs** (`/en/blog/post#h-why`), so their rule is part of the interface: `h-`, followed by the heading text lowercased, accents removed (`é` becomes `e`), and every run of other characters, apostrophes included, replaced by a single `-`, trimmed at both ends; a repeated identifier on the same page gets `-1`, `-2`, and so on. `À propos de l’infrastructure` gives `h-a-propos-de-l-infrastructure`.
 
 ## 7. Rendering
 
 ### 7.1 Renderer
 
-The backend renders with **markdown-it-py** and the official plugins of the same project (`mdit-py-plugins`, Executable Books). Each feature the contents use is native to the parser or one of these plugins:
+The renderer is a small Node service in this repository (`renderer/`), built on **markdown-it**, the reference JavaScript implementation of CommonMark (the Python markdown-it-py is a port of it), with plugins for each feature the contents use:
 
 | Feature | Provided by |
 |---|---|
-| CommonMark (paragraphs, lists including lists directly after a paragraph, emphasis, links, images, block quotes, code, hard breaks, escapes) | markdown-it-py core, `commonmark` preset |
-| Tables (with column alignment), strikethrough | Core rules `table` and `strikethrough`, enabled on the `commonmark` preset (the `gfm-like` presets also enable automatic linking, which is not wanted) |
-| Front matter | `front_matter_plugin`; the YAML is parsed with a safe loader |
-| Admonitions | `admon_plugin`, rendered through its `render` hook to the markup of section 6.5 |
-| Syntax highlighting | The `highlight` option with `highlight_verbatim=True`, calling Pygments' `HtmlFormatter(cssclass="codehilite", wrapcode=True)` |
-| Math | `dollarmath_plugin(allow_space=False, allow_digits=False, double_inline=True)`, rendered to MathML by `latex2mathml`; an invalid formula is shown as its source instead of failing the page |
-| Heading identifiers | `anchors_plugin(min_level=1, max_level=6)` with an ASCII slug function and the `h-` prefix; duplicates get `-1`, `-2` |
-| Author attributes | `attrs_plugin` and `attrs_block_plugin` |
-| Sanitising | `nh3` (section 9.3) |
+| CommonMark (paragraphs, lists, emphasis, links, images, block quotes, code, hard breaks, escapes) | markdown-it core, `commonmark` preset; raw HTML enabled (`html: true`) and sanitised afterwards (section 9.3) |
+| Tables (with column alignment), strikethrough | Core rules `table` and `strikethrough`, enabled on the `commonmark` preset (the default preset also enables automatic linking and typographic replacements, which are not wanted) |
+| Admonitions (`::: note`, `::: warning Title`, closed by `:::`) | `markdown-it-container`, from the markdown-it project, one container per type, rendered to the markup of section 7.2 |
+| Heading identifiers | `markdown-it-anchor`, with the slug rule of section 6.5 and no `tabindex` |
+| Author attributes (`{target="_blank"}`, `{width="50%"}`, `{.name}`) | `markdown-it-attrs`, with an explicit list of allowed attributes; its default allows any attribute, including event handlers |
+| Math (`$…$`, `$$…$$`) | `@mdit/plugin-katex` with **KaTeX**: output `htmlAndMathml` (the typeset HTML, plus hidden MathML for assistive technologies and agents), `throwOnError: false`, `trust: false`, limits on macro expansion and sizes. A `$` followed by a digit or a space never opens math, so "$5 and $6" stays text; code is never read as math |
+| Syntax highlighting | **Shiki**, with a light and a dark theme emitted together as CSS variables, so the stylesheet switches between them |
+| Sanitising | `sanitize-html` (section 9.3) |
 
-- **Versions:** `markdown-it-py>=4.4.0` and `mdit-py-plugins>=0.8.0`, pinned exactly in the lock file. Releases can change the output, so the reference rendering (section 6.5) and the parity corpus (section 8.3) run on every dependency update.
-- **The admonition renderer** depends on the plugin's token structure; a test covers it.
-- **CommonMark differences from the previous renderer**, none used by the contents today: an ordered list that does not start at 1 cannot interrupt a paragraph; underscores inside words (`snake_case`) are not emphasis; `markdown="1"` inside an HTML block is not supported.
-- **Defects of the previous renderer (markdown2) that this removes:** placeholders leaking into code that contains backticks (visible today on the MLflow article), prose with dollar amounts turned into math, a cache that grows and slows every render for the life of the process, and a page failure on an empty formula.
+- **One KaTeX.** The renderer and the stylesheets take KaTeX from the same entry of the same lock file, so the markup and the CSS and fonts that style it are always the same version. CI fails if more than one copy of `katex` is installed (some plugins bring their own; `@vscode/markdown-it-katex` is not used for this reason).
+- **Versions** are pinned by the lock file. A dependency update that changes the output shows in the content corpus test (section 14), in the update's pull request.
+- **Front matter** never reaches the renderer (section 6.3).
 
-On the current contents, after the syntax port of section 16, the output is identical to today's except for the MLflow fix, HTML comments, and small layout-equivalent changes on three pages (verified December 2026). It is also about six times faster, and linear in input size.
+### 7.2 Output
 
-The rendered HTML is produced during the index rebuild (section 3.4). The same function serves pages and the writer mode's preview (section 10), so both always agree.
+The markup is internal to this repository: the renderer produces it and the stylesheets style it, in the same release. It is not part of the contract with the backend.
 
-### 7.2 Without JavaScript, and when the script fails
+| Content | Markup |
+|---|---|
+| Ordinary markdown | Standard HTML elements |
+| Headings | `id` by the rule of section 6.5 |
+| Admonitions | `<aside class="admonition {type}"><strong>{Type}</strong><em>{Title}</em>…body…</aside>`, the current markup, for the types the contents use (note, tip, hint, important, attention, caution, warning, danger, error); bodies may contain any markdown, including lists and code |
+| Code in a known language | Shiki's `<pre class="shiki">`, with each token's colours as CSS variables for both themes |
+| Code without a language, or in an unknown one | `<pre><code>…</code></pre>` |
+| Math | KaTeX's `<span class="katex">`, typeset with KaTeX's stylesheet and fonts, plus hidden MathML; display math in `<span class="katex-display">`. Invalid TeX shows as its source, in red, with KaTeX's error message as a tooltip |
+| Tables with aligned columns, ordered lists not starting at 1 | `style="text-align:…"` on `th` and `td`; `start` on `ol` |
+| Author attributes and raw HTML | Kept within the sanitiser's allowlist (section 9.3) |
 
-The article is in the HTML, so:
+The article needs no JavaScript to display: KaTeX and Shiki run on the server, and the browser receives HTML and CSS.
+
+### 7.3 Process
+
+- **Process:** one Node process (LTS release); each render runs in a worker thread. A render that exceeds its time limit (2 s, several times the slowest measured render) is stopped by terminating the worker, which is then replaced; the request answers `503`. A timer alone could not stop it, because rendering is synchronous.
+- **Image:** built in two stages: `npm ci` from the lock file and a bundle of the service in an official Node image, then the bundle alone in a minimal Node runtime image (no package manager, no shell), run as a non-root user with a read-only root filesystem.
+- **Resources:** request 128 Mi, limit 256 Mi of memory (the worker's heap is capped).
+- **Measured** on a prototype with the current contents (December 2026): ready in under 0.6 s; all 20 pages rendered in about 140 ms; a page with 31 formulas in about 40 ms; adversarial inputs (macro and brace bombs, 500 KB of prose, deep nesting) all finished, the slowest in 750 ms.
+
+### 7.4 Without JavaScript, and when the script fails
+
+The article, math included, is in the HTML, so:
 
 - **clients without JavaScript** see the full rendered article inside the normal frame;
 - **agents and crawlers** read it as ordinary page content. In a live test (December 2026), ChatGPT's fetcher read page HTML without running JavaScript, claude.ai's browser rendered pages like a human, and a coding agent requested `text/markdown` (section 5.2); all of them receive the article;
-- **a script that fails to load** (version skew, a blocked file) or fails at run time never hides the article, the navigation or fragment links. The interactive features, the chat first among them, are restored by the recovery script (section 7.3).
+- **a script that fails to load** (version skew, a blocked file) or fails at run time never hides the article, the navigation or fragment links. The interactive features, the chat first among them, are restored by the recovery script (section 7.5).
 
-### 7.3 Recovery from skew and asset failures
+### 7.5 Recovery from skew and asset failures
 
 A constant inline script (under 1 KB) sits at the top of `<head>`, before any other script or stylesheet. Its source lives in this repository; the build minifies it and writes it into the template, inside `{% raw %}`, so Jinja never alters it. Its purpose is to bring back the features that depend on the page's files, the chat in particular, when those files fail to load.
 
@@ -493,7 +527,7 @@ Alternatives considered: pinning a visitor to one release (needs a version-aware
 
 - **Preact** with **@preact/signals**: about 10 KB gzipped together, for the interactive features.
 - **Vite** for building, TypeScript checked by `tsc`.
-- No markdown renderer, sanitiser or math library in the browser: the article arrives rendered.
+- No markdown renderer, sanitiser or math library in the browser: the article arrives rendered. They run in the renderer (section 7), on the server.
 - No client-side router: pages are real documents.
 
 ### 8.2 Script lifecycle
@@ -503,7 +537,7 @@ Alternatives considered: pinning a visitor to one release (needs a version-aware
 
 The browser scrolls to `location.hash` by itself, since heading identifiers are in the HTML.
 
-**Lazily loaded features** (the writer mode's editor, the chat's conversation code) are fetched with dynamic `import()`. During a rollout such a file may be missing (section 3.3), and a failed dynamic import fires no element event, so the recovery script cannot see it. The script listens for Vite's `vite:preloadError` event, fired when a dynamic import or its stylesheet fails, and reloads the page on the schedule and with the state of section 7.3. When it gives up, the feature reports that it is unavailable.
+**Lazily loaded features** (the writer mode's editor, the chat's conversation code) are fetched with dynamic `import()`. During a rollout such a file may be missing (section 3.3), and a failed dynamic import fires no element event, so the recovery script cannot see it. The script listens for Vite's `vite:preloadError` event, fired when a dynamic import or its stylesheet fails, and reloads the page on the schedule and with the state of section 7.5. When it gives up, the feature reports that it is unavailable.
 
 **Known gap:** a lazy import can fail long after the page loaded, for example when writer mode is entered in a tab opened before a release. The automatic reload then discards unsaved state on the page. The shared asset store (section 3.3) closes this gap, since the tab's files remain available. Once it exists, a later failure can show a notice offering a reload instead of reloading automatically.
 
@@ -514,7 +548,9 @@ Progressive enhancements, optional and harmless where unsupported:
 
 ### 8.3 Styling the article
 
-The frontend's stylesheets style the vocabulary of section 6.5, and give headings a `scroll-margin-top` so that a fragment target is not hidden under a fixed header: standard elements, the admonition markup, the Pygments token classes and MathML. They are developed and tested against the backend's reference rendering. A test corpus of the current pages, rendered by the current backend and by the new one, is compared as HTML trees before the switch, attributes included (for example `target`), to catch anything the renderer changes or the sanitiser removes; the accepted differences (section 7.1) are listed in the test. After the switch, the corpus's new output is committed and the comparison stays as a regression test for dependency updates.
+The frontend's stylesheets style the renderer's output (section 7.2): standard elements, the admonition markup, KaTeX's markup (KaTeX's own stylesheet and fonts, loaded only on pages with math), and Shiki's theme variables, switched by `prefers-color-scheme`. Headings get a `scroll-margin-top`, so that a fragment target is not hidden under a fixed header. The stylesheets are developed against the renderer's output for the real contents (section 15).
+
+Before the switch, the current pages rendered by the current site and by the renderer are compared as HTML trees, outside code and math, to catch anything the renderer changes or the sanitiser removes; the accepted differences are listed in the test.
 
 ### 8.4 Interactive features (later)
 
@@ -527,7 +563,7 @@ None changes the URL.
   - the model is taken from the standard `GET /v1/models` (`data[0].id`), and its name is shown in the chat's information tooltip, or a "not available" text when the request fails;
   - the persona instructions (who the assistant speaks about) belong to the chatbot application. Until it provides them, the island sends them as the first system message, as today.
 - **Search:** an overlay; results come from `GET /api/search` (section 10).
-- **Writer mode:** a toggle on the page. Collaborative editing on the markdown text (CodeMirror, Yjs), loaded only when the mode is entered. Its preview is rendered by the backend through `POST /api/render` (section 10), with updates throttled while typing.
+- **Writer mode:** a toggle on the page. Collaborative editing on the markdown text (CodeMirror, Yjs), loaded only when the mode is entered. Its preview goes through the backend's `POST /api/render` (section 10) to the same renderer as the pages, with updates throttled while typing.
 - **Comments and live updates:** loaded after the page has loaded. A live connection (WebSocket) opens after the page has loaded and closes on `pagehide`, so that the browser's back/forward cache keeps working.
 
 ### 8.5 Interface strings
@@ -559,13 +595,13 @@ The current styles (reading column width, tables, blockquotes, code, admonitions
 ### 9.1 Injection
 
 - Template values are escaped by Jinja's autoescaping. JSON-LD is serialised with `|tojson`, which escapes `<`, `>`, `&` and `'`.
-- The template uses `|safe` on exactly one value, `page.html`, which the backend has sanitised (section 9.3). No other page data is ever marked safe.
+- The template uses `|safe` on exactly one value, `page.html`, which the renderer has sanitised (section 9.3). No other page data is ever marked safe.
 
 ### 9.2 Content Security Policy
 
 The policy has two parts, because a policy delivered in a `<meta>` element cannot set `frame-ancestors`, and because the chatbot's origin is known to the frontend, not to the backend.
 
-**Page policy:** written by the frontend build into the template, as the first element after `<meta charset>`. The build computes the hash of the recovery script (section 7.3) from the exact text it inserts, so the two cannot drift:
+**Page policy:** written by the frontend build into the template, as the first element after `<meta charset>`. The build computes the hash of the recovery script (section 7.5) from the exact text it inserts, so the two cannot drift:
 
 ```
 default-src 'self';
@@ -589,7 +625,7 @@ frame-ancestors 'none'
 A browser enforces every policy it receives, so the header contains **only** `frame-ancestors`. Adding `script-src` or `default-src` to it would block the recovery script despite its hash. A test enforces this.
 
 - **Scripts:** files from the site, plus the recovery script by its hash. `'unsafe-hashes'` and `'strict-dynamic'` are not used (`'strict-dynamic'` would disable `'self'`). JSON-LD is data and is never executed.
-- **Style attributes** (`style-src-attr 'unsafe-inline'`): existing raw HTML in the contents and markdown tables with aligned columns use `style` attributes. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
+- **Style attributes** (`style-src-attr 'unsafe-inline'`): KaTeX positions every part of a formula with `style` attributes, Shiki colours tokens with them, and aligned table columns use them. Allowing them is low-risk (they cannot run script) and keeps stylesheets and `<style>` elements restricted to the site's own files.
 - **Connections:** the site and the chatbot (section 8.4). The chatbot's origin is a placeholder filled at deployment (section 3.7).
 - **Images:** the site and, once media move, the object storage origin. No arbitrary `https:` origins, so raw HTML cannot load third-party tracking images.
 - **No `data:` URLs:** Vite's `assetsInlineLimit` is set to `0`, so no asset is inlined, and the policy allows none.
@@ -599,51 +635,31 @@ A browser enforces every policy it receives, so the header contains **only** `fr
 
 ### 9.3 Sanitising the rendered HTML
 
-The markdown may contain raw HTML from the author, so the backend sanitises the rendered HTML with **nh3** (bindings to the Rust library ammonia) during the index rebuild, with an explicit allowlist derived from what the renderer and the current contents produce:
+The renderer sanitises **the whole rendered article**, not only the raw HTML the author wrote: plugins can produce attributes too (`markdown-it-attrs` would emit event handlers and `javascript:` links if it were not restricted). It uses **sanitize-html**, with an explicit allowlist derived from the markup of section 7.2 and the current contents.
 
-```python
-TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "em", "strong",
-        "a", "img", "blockquote", "hr", "br", "pre", "code", "s",
-        "table", "thead", "tbody", "tr", "th", "td", "aside", "div", "span", "center",
-        "math", "mrow", "mi", "mn", "mo", "ms", "mtext", "mspace", "mfrac", "msqrt", "mroot",
-        "msub", "msup", "msubsup", "munder", "mover", "munderover", "mtable", "mtr", "mtd",
-        "mstyle", "mpadded", "mphantom", "menclose"}
-ATTRIBUTES = {
-    "*": {"class"},
-    **{h: {"id"} for h in ("h1", "h2", "h3", "h4", "h5", "h6")},
-    "a": {"href", "title"},
-    "img": {"src", "alt", "title", "width", "height"},
-    "ol": {"start"},
-    "div": {"style"}, "th": {"style"}, "td": {"style"},
-    "math": {"xmlns", "display"},
-    "mo": {"stretchy", "fence", "form", "accent", "lspace", "rspace", "separator",
-           "largeop", "movablelimits", "minsize", "maxsize"},
-    "mi": {"mathvariant"}, "mn": {"mathvariant"}, "mtext": {"mathvariant"}, "ms": {"mathvariant"},
-    "mover": {"accent"}, "munder": {"accentunder"}, "mfrac": {"linethickness"},
-    "mspace": {"width", "height", "depth", "linebreak"},
-    "mstyle": {"displaystyle", "scriptlevel", "mathvariant", "mathsize", "mathcolor", "mathbackground"},
-    "mtable": {"columnalign", "rowspacing", "columnspacing", "columnlines", "rowlines", "displaystyle"},
-    "mtd": {"columnalign"}, "menclose": {"notation"},
-    "mpadded": {"width", "height", "depth", "lspace", "voffset"},
-}
-nh3.clean(html, tags=TAGS, attributes=ATTRIBUTES,
-          tag_attribute_values={"a": {"target": {"_blank"}}},
-          link_rel="noopener noreferrer")
-```
+**Trusted fragments.** KaTeX's and Shiki's output needs markup that authors must never be allowed to write (`style` on any element, `svg` for some stretchy symbols). The renderer therefore:
 
-- `id` is allowed on headings only, and `style` on `div`, `th` and `td` only, so raw HTML cannot reuse identifiers the page or its scripts rely on;
-- `target` is allowed with the value `_blank` only, and every link receives `rel="noopener noreferrer"`;
+1. renders math and code into separate fragments, and leaves in their place a placeholder element carrying a random value generated for this render;
+2. sanitises the article with the allowlist, in which those placeholders are allowed and `style` and `svg` are not;
+3. replaces each placeholder with its fragment.
+
+The placeholders are inserted at the token level, by the renderer itself, so text in the markdown can never be taken for one, and an author cannot predict the random value.
+
+**The allowlist:**
+
+- the standard elements of the renderer's output, `aside` for admonitions, and the elements the contents' raw HTML uses;
+- `id` on headings only; `class` on elements; `style` only on `th` and `td` (column alignment) and `div` (existing contents);
+- `a` with `href` (`http`, `https`, `mailto` and relative URLs only), `title`, and `target` with the value `_blank` only; every link receives `rel="noopener noreferrer"`;
+- `img` with `src`, `alt`, `title`, `width`, `height`;
 - everything else is removed: scripts, event-handler attributes, `javascript:` and `data:` URLs, `form`, `input`, `button`, `textarea`, `select`, `style` elements, `iframe`, `object`, `embed`, `base`, `meta`;
-- **before other authors can write:** `style` values are restricted to a list of properties (`filter_style_properties`), so content cannot overlay the page, and heading identifiers must carry the `h-` prefix;
-- nh3 is pinned and kept up to date.
+- **before other authors can write:** `style` values are restricted to a list of properties, so content cannot overlay the page, and heading identifiers written by authors must carry the `h-` prefix.
 
-The allowlist covers everything the renderer of section 7.1 emits for the current contents; the parity corpus (section 8.3) detects anything it removes.
-
-Sanitising happens once, on the server, before any reader receives the HTML. Today the only authors are trusted, but collaborative editing will add others, and sanitising from the start avoids a later gap. The writer mode's preview (section 10) goes through the same sanitiser.
+Sanitising happens once, in the renderer, before any reader receives the HTML. Today the only authors are trusted, but collaborative editing will add others, and sanitising from the start avoids a later gap. The writer mode's preview goes through the same renderer, so through the same sanitiser.
 
 ### 9.4 Access control (later)
 
 - Reading is public. Access control covers actions (writing, deleting, previewing), enforced by the backend on API requests with an OpenID Connect session. The sign-in flow starts from an action in the island.
+- **The renderer performs no access control.** It is reachable only from inside the unit (section 3.2), so every request it receives comes from the backend, which has already checked the caller.
 - Pages are never placed behind a redirect to a sign-in page at the proxy, because link-preview fetchers and search engines would then index the sign-in page.
 
 ## 10. API
@@ -653,7 +669,7 @@ Version 1 is small; it grows with the features.
 | Endpoint | Purpose | Notes |
 |---|---|---|
 | `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
-| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4). Takes markdown (at most 256 KB), returns sanitised HTML from the renderer of section 7.1, in the vocabulary of section 6.5. Renders in a separate worker process, which is terminated after a timeout (a Python thread cannot be stopped). Rate-limited per user |
+| `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4) and rate-limited per user. The backend checks the caller, then forwards the markdown (at most 512 KB) to the renderer (section 6.5) and returns its `html` and `has_math`. The preview is therefore rendered exactly like the published page |
 
 Later: comments, sessions, live updates and collaborative editing (WebSocket). The API is covered by the contract version (section 6.1): a breaking change to it is a major contract change.
 
@@ -663,9 +679,9 @@ FastAPI's interactive documentation is off in production (`WEBSITE_API_DOCS`, se
 
 ## 11. Versioning
 
-- **The contract** (template context, rendered HTML vocabulary and API) has its own version, `major.minor`, declared by the template (section 6.1).
+- **The contract** (template context, renderer interface and API) has its own version, `major.minor`, declared by the template (section 6.1) and reported by the renderer (section 6.5). The markdown dialect the renderer accepts is part of it: removing or changing a syntax the contents use is a major change.
 - **Both packages** follow semantic versioning. A change of contract major is a major release of both. A compatible contract addition is a minor release of the side that adds it. A release with no interface change is a patch.
-- **The deployment** pins exact versions of both images. A pair is compatible when the backend supports the contract version declared by the template, which the backend checks at startup.
+- **The deployment** pins exact versions of the images: the backend's, and one tag for the frontend's two images (section 3.2). A pair is compatible when the backend supports the contract version declared by the template, which the backend checks at startup.
 
 ## 12. Link previews and search engines
 
@@ -694,13 +710,15 @@ Content media move to object storage later.
 | Test | Checks |
 |---|---|
 | Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup. The hash in the page policy matches the inline script in the rendered output |
-| Reference rendering | The backend's CI renders the reference page (section 6.5) twice and compares both with the committed result, so non-deterministic output fails; the frontend's CI styles it |
-| Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed; the raw HTML patterns of the contents, MathML and Pygments markup survive; `target` keeps its value and links gain `rel` |
+| Content corpus | The frontend's CI renders every page of website-contents with the renderer and compares the result with the committed output, so a dependency update or a dialect change that alters an article shows in its pull request. A reference page also exercises every row of section 7.2, code containing `$` and backticks, prose with dollar amounts, and invalid TeX |
+| Renderer interface | Both CIs test `POST /render` and `GET /version` against the schema of section 6.5: limits (`413`), the time limit (`503`, then the next render succeeds), the heading identifier rule |
+| One KaTeX | The frontend's CI fails if more than one version of `katex` is installed |
+| Sanitiser | Scripts, event handlers, `javascript:` URLs and forbidden elements are removed, whether written as raw HTML or as author attributes; a `style` or `svg` written by an author is removed while KaTeX's and Shiki's survive; text resembling a placeholder stays text; the raw HTML patterns of the contents survive; `target` keeps its value and links gain `rel` |
 | Markup | Rendered fixtures pass an HTML validator |
 | Size budget | Section 8.6 |
-| Renderer parity | The corpus of current pages (section 8.3) |
+| Migration parity | The current pages, current site against renderer, before the switch (section 8.3) |
 | Browser smoke test | A fixture page, served with the production headers and policy, loads in a headless browser, shows the article, scrolls to a fragment, and logs no console errors or policy violations |
-| No JavaScript | The same page with scripting disabled shows the frame and the rendered article |
+| No JavaScript | The same page with scripting disabled shows the frame and the rendered article, with typeset math and highlighted code |
 | Skew recovery | With the entry script returning `404` once, the page reloads and the chat appears. With it always missing, the article and navigation stay intact and the page stops reloading after 5 s. A failed lazy import follows the same schedule. No policy violation is logged |
 | Header policy | Page responses carry a header policy containing only `frame-ancestors` |
 | Frontend configuration | The init step fills every placeholder, and fails on a missing or invalid value |
@@ -709,16 +727,16 @@ Content media move to object storage later.
 
 ## 15. Development
 
-- **Frontend alone:** the Vite development server with fixture contexts, whose `page.html` comes from the backend's reference rendering, rendered by a small Jinja preview script, so the template and stylesheets can be worked on without the backend.
-- **Together:** a backend development mode that loads the source `index.html`, renders it with real data, and proxies `/static/` and the hot-reload WebSocket to the Vite development server.
+- **Frontend alone:** the Vite development server with fixture contexts whose `page.html` comes from the renderer, run locally on the contents, through a small Jinja preview script, so the template, the stylesheets and the renderer can be worked on together without the backend.
+- **Together:** a backend development mode that loads the source `index.html`, renders it with real data and a local renderer (`WEBSITE_RENDERER_URL`), and proxies `/static/` and the hot-reload WebSocket to the Vite development server.
 
 ## 16. Migration
 
 1. **This document** is reviewed and merged.
-2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget), the article stylesheets against the reference rendering, the chat island (replacing the current chat widget), then the visual design. Built as an image on every release.
+2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget); the renderer (section 7) with its interface, sanitiser and tests; the article stylesheets against the renderer's output; the chat island (replacing the current chat widget); then the visual design. Both images built on every release.
 3. **Backend:**
-   - the content source interface (section 3.4), with the rendered HTML cache;
-   - markdown-it-py with its plugins replacing markdown2 (section 7.1), nh3, and the reference rendering in CI;
+   - the content source interface (section 3.4): front matter with `python-frontmatter` and a pydantic model (section 6.3), the rendered HTML kept with the index;
+   - the renderer client (section 6.5), with the interface version check; markdown2, Pygments and latex2mathml leave the backend;
    - a page handler that fills the template with the version 1.0 context;
    - content negotiation, `sitemap.xml` and `robots.txt`;
    - the startup checks;
@@ -728,11 +746,11 @@ Content media move to object storage later.
    - the content index rebuilt on git-sync revisions;
    - removal of the old templates, the locale files, the chat widget and the service URL variables.
 4. **Contents:**
-   - the admonitions ported to `!!! type "Title"` (21 occurrences), and the two hand-written HTML admonitions (the DNS-01 article) to native ones, by a script;
+   - the admonitions ported to `::: type Title` (21 occurrences), and the two hand-written HTML admonitions (the DNS-01 article) to native ones, by a script;
    - raw HTML replaced by author attributes where possible (images, centred blocks, links that open in a new tab);
    - the page that documents the markdown syntax rewritten for the new renderer;
    - `short_title` on section pages, whose titles are long.
-5. **Deployment:** the unit described in section 3.2, with its probes (section 3.8), on a pre-production environment first.
+5. **Deployment:** the unit described in section 3.2, renderer included, with its probes (section 3.8) and network policy, on a pre-production environment first.
 6. **Switch:** after the parity review and the preview checks (link preview debuggers, a no-JavaScript fetch, an agent fetch).
 
 ## 17. Open questions
