@@ -37,7 +37,7 @@ Every page is a real document with a clean URL. Each page response contains the 
 ### Accepted costs
 
 - **Two release pipelines and a version pair** to manage, for a site with one author. This buys independent ownership of the two parts.
-- **A Node runtime on the server.** The renderer is a Node process in the deployment unit: about 100 MB of memory at rest and up to about 200 MB after rendering (measured December 2026), and a JavaScript dependency tree with a faster security-release cadence than the backend's. Renovate keeps it current. This buys KaTeX's typesetting with no JavaScript in the reader's browser and none inside the backend.
+- **A Node runtime on the server.** The renderer is a Node process in the deployment unit: about 150 MB of memory at rest and up to about 235 MB after rendering (measured December 2026, section 7.3), and a JavaScript dependency tree with a faster security-release cadence than the backend's. Renovate keeps it current. This buys KaTeX's typesetting with no JavaScript in the reader's browser and none inside the backend.
 - **The content's markdown dialect is owned by the frontend.** Authors write the syntax the renderer understands (section 7.1); a change to it is a major contract change, and the frontend's CI renders the whole content to catch breakage (section 14).
 - **The writer mode's preview depends on the backend.** Each preview is an API call (section 10), so it needs the network: a few milliseconds of rendering plus the round trip.
 
@@ -489,10 +489,10 @@ The article needs no JavaScript to display: KaTeX and Shiki run on the server, a
 
 ### 7.3 Process
 
-- **Process:** one Node process (LTS release); each render runs in a worker thread. A render that exceeds its time limit (2 s, several times the slowest measured render) is stopped by terminating the worker, which is then replaced; the request answers `503`. A timer alone could not stop it, because rendering is synchronous.
+- **Process:** one Node process (LTS release) with a pool of two worker threads, managed by **piscina**. Each worker is an OS thread with its own JavaScript engine instance (heap, garbage collector, event loop) and its own copy of the renderer; workers share no JavaScript state and communicate by messages. Each render runs in one worker, so one slow render does not block the other worker; further requests wait in the pool's queue.
+- **Time limit:** each render is given 2 s, several times the slowest measured render. A render that exceeds it is cancelled (an `AbortSignal` passed to the pool), which terminates its worker; the pool starts a replacement and the request answers `503`. A timer alone could not stop the render, because rendering is synchronous; terminating the worker is clean because it shares no state with the rest of the process.
 - **Image:** built in two stages: `npm ci` from the lock file and a bundle of the service in an official Node image, then the bundle alone in a minimal Node runtime image (no package manager, no shell), run as a non-root user with a read-only root filesystem.
-- **Resources:** request 128 Mi, limit 256 Mi of memory (the worker's heap is capped).
-- **Measured** on a prototype with the current contents (December 2026): ready in under 0.6 s; all 20 pages rendered in about 140 ms; a page with 31 formulas in about 40 ms; adversarial inputs (macro and brace bombs, 500 KB of prose, deep nesting) all finished, the slowest in 750 ms.
+- **Measured** on a prototype with the current contents (December 2026): ready in under 0.6 s; all 20 pages rendered in about 140 ms; a page with 31 formulas in about 40 ms; adversarial inputs (macro and brace bombs, 500 KB of prose, deep nesting) all finished, the slowest in 750 ms. With two workers: about 150 MB of memory at rest and about 235 MB after repeated renders of every page; an idle worker uses no measurable CPU; replacing a terminated worker takes about 0.4 s.
 
 ### 7.4 Without JavaScript, and when the script fails
 
