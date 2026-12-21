@@ -96,8 +96,8 @@ Rules:
 The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.languages`, `sitemap.xml` and `/api/search` use only this interface.
 
 - **Today:** the markdown files, indexed in memory at startup and rebuilt when git-sync switches to a new revision (the backend checks the `current` link's target at most every few seconds). The rebuild happens off the request path; requests keep using the previous index until the new one is complete.
-- **Rendered HTML** is produced during the index rebuild, off the request path: the backend sends each new or changed page's body to the renderer (section 6.5) and keeps the result with the index, keyed by a hash of the body. A page is rendered once per content change and unit, never on a reader's request. The new index replaces the old one only once every page is rendered.
-- **When the renderer fails** during a rebuild, the backend keeps the previous index and retries on the next check; readers keep receiving the previous version of the changed pages. At startup there is no previous index, so the unit becomes ready only after the first complete render (section 3.8).
+- **Rendered HTML** is kept in a cache keyed by a hash of the page body. The index holds metadata only, so rebuilding it never waits for rendering. A page missing from the cache is rendered when it is first requested (a few milliseconds; concurrent requests for the same page share one render), and after each rebuild the backend renders the new and changed pages in the background, so readers rarely wait for a render.
+- **Failures stay local to a page.** When a page cannot be rendered (the renderer is unavailable, or the render exceeds its limit), the backend serves the page's last rendered version if it has one, and otherwise answers `503` with `Retry-After` for that page alone. Every other page, the index, content updates and the unit's readiness are unaffected; the failure is logged.
 - **Media** (`/assets/`, and the image dimensions of section 6.3) are read from the same content tree, outside this interface, until they move to object storage (section 13).
 - **Later:** the database. Replacing the source changes no URL, response or template variable.
 - **`sitemap.xml`** is generated from the interface, kept in memory, rebuilt when content changes, and served with an `ETag`. `lastmod` comes from each page's `updated` value, never from the current date.
@@ -108,7 +108,7 @@ The backend reads content through a single interface: list the pages (language, 
 browser ──GET /en/blog/post──▶ reverse proxy ──▶ backend
                                                  1. resolve path
                                                  2. read markdown + front matter
-                                                 3. take the article HTML from the index (rendered by the renderer at rebuild)
+                                                 3. take the article HTML from the cache, or have the renderer render it
                                                  4. render the template with data
 browser ◀──── HTML: frame, <head> metadata, article ────┘
 browser ──GET /static/index-3f9a2c.js (cached)──▶ frontend container
@@ -156,7 +156,7 @@ Today the probes request `/en/home`, which ties the unit's health to one content
 
 | Container | Readiness | Liveness |
 |---|---|---|
-| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer's interface version matches (section 6.5), and the content index is built and rendered | `GET /healthz/live`: `200` while the process serves requests |
+| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer answers with a matching interface version (section 6.5), and the content index is built. Rendering is not awaited: one page that fails to render must not keep the site from serving | `GET /healthz/live`: `200` while the process serves requests |
 | frontend | `GET /healthz` on nginx: `200` | same |
 | renderer | Startup probe: a command in the container (`node /app/healthcheck.mjs`) that calls `GET /healthz` on localhost, since the kubelet cannot reach a localhost-only port | The same command |
 
@@ -187,6 +187,7 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 | Case | Status | Template data |
 |---|---|---|
 | Page found | `200` | Full page |
+| Page found, cannot be rendered and never was (section 3.4) | `503` with `Retry-After` | n/a: a short plain error, not cached |
 | Path without language, page exists in either language | `307` to the preferred language | n/a |
 | Path not in normal form, page exists | `307` to the normal form | n/a |
 | Path longer than 256 characters or deeper than 5 segments | `404` | `page.kind = "not_found"` |
