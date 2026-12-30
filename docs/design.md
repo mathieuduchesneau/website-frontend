@@ -187,18 +187,19 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 
 | Case | Status | Template data |
 |---|---|---|
+| Path breaks a URL rule (below) | `400` | n/a: a short plain error naming the rule |
 | Page found | `200` | Full page |
 | Page found, cannot be rendered and never was (section 3.4) | `503` with `Retry-After` | n/a: a short plain error, not cached |
 | Path without language, page exists in either language | `307` to the preferred language | n/a |
 | Path not in normal form, page exists | `307` to the normal form | n/a |
-| Path longer than 256 characters or deeper than 5 segments | `404` | `page.kind = "not_found"` |
 | Page missing, translation exists | `404` | `page.kind = "not_found"`, with links to the languages where the page exists |
 | Page missing (with or without language in the path) | `404` | `page.kind = "not_found"` |
 
+- **URL rules.** Every page's path is at most 256 characters long and 5 segments deep, language included, and holds no `..` segment, backslash or control character. The backend checks the decoded path before anything else, so a path that breaks a rule never reaches the language redirect, the caches or the disk, and all later work is bounded. A path that follows the rules but has no page is a `404`.
 - The redirect always uses the language preferred by `Accept-Language`, even when the page exists only in the other language. The reader then receives the `404` with a link to the translation, and chooses.
 - Every page is public. A page whose `scope` is not `public` answers `404`, like a missing page, and is left out of every listing. Drafts are an open question (section 17).
-- **Normal form** (as today): lowercase; no trailing or repeated slashes; no `index` segment (`/en/blog/index` becomes `/en/blog`); characters other than letters, digits, `-` and `/` are removed. A query string is ignored (section 2).
-- These rules keep the current behaviour, with three changes: non-public pages answer `404` instead of `403`, over-long or over-deep paths answer `404` instead of `500`, and `HEAD` is answered instead of `405`.
+- **Normal form** (as today): lowercase; no trailing or repeated slashes; no `index` segment (`/en/blog/index` becomes `/en/blog`); characters other than letters, digits, `-` and `/` are removed, so a link pasted with a trailing `)` or `...` still finds its page. A query string is ignored (section 2).
+- These rules keep the current behaviour, with three changes: non-public pages answer `404` instead of `403`, paths that break a URL rule answer `400` instead of `500`, and `HEAD` is answered instead of `405`.
 - The `404` responses render the same template, so they show the site's frame in the right language. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
 
 ### 5.2 Content negotiation
@@ -732,7 +733,7 @@ Content media move to object storage later.
 | Header policy | Page responses carry a header policy containing only `frame-ancestors` |
 | Frontend configuration | The init step fills every placeholder, and fails on a missing or invalid value |
 | Screen sizes | The smoke test also runs at a phone width (390 px): no horizontal page scroll, navigation reachable, chat closed |
-| Routing | Normal-form redirects, ignored query strings, `HEAD`, over-long paths (`404`), health endpoints |
+| Routing | Normal-form redirects, ignored query strings, `HEAD`, each URL rule (`400`, on a page and on a path without language), a trailing `...` removed, health endpoints |
 
 ## 15. Development
 
@@ -751,7 +752,7 @@ Content media move to object storage later.
    - the startup checks;
    - the header policy (section 9.2);
    - forwarded headers trusted only from the proxy;
-   - the health endpoints, `HEAD`, the URL limits answering `404`, and `WEBSITE_API_DOCS`;
+   - the health endpoints, `HEAD`, the URL rules answering `400`, and `WEBSITE_API_DOCS`;
    - the content index rebuilt on git-sync revisions;
    - removal of the old templates, the locale files, the chat widget and the service URL variables.
 4. **Contents:**
