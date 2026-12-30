@@ -187,7 +187,7 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 
 | Case | Status | Template data |
 |---|---|---|
-| Path breaks a URL rule (below) | `400` | n/a: a short plain error naming the rule |
+| Path breaks a URL rule (below) | `400` | `page.kind = "invalid_url"` |
 | Page found | `200` | Full page |
 | Page found, cannot be rendered and never was (section 3.4) | `503` with `Retry-After` | n/a: a short plain error, not cached |
 | Path without language, page exists in either language | `307` to the preferred language | n/a |
@@ -195,12 +195,12 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 | Page missing, translation exists | `404` | `page.kind = "not_found"`, with links to the languages where the page exists |
 | Page missing (with or without language in the path) | `404` | `page.kind = "not_found"` |
 
-- **URL rules.** Every page's path is at most 256 characters long and 5 segments deep, language included, and holds no `..` segment, backslash or control character. The backend checks the decoded path before anything else, so a path that breaks a rule never reaches the language redirect, the caches or the disk, and all later work is bounded. A path that follows the rules but has no page is a `404`.
+- **URL rules.** Every page's path is at most 256 characters long and 5 segments deep, language included, and holds no `..` segment, backslash or control character. The backend checks the decoded path before anything else, so a path that breaks a rule never reaches the language redirect, the caches or the disk, and all later work is bounded. The language of the answer is the path's first segment when it is a supported language, otherwise the preferred one. The refused path is written to the log, escaped, with the rule it breaks; never to the page. A path that follows the rules but has no page is a `404`.
 - The redirect always uses the language preferred by `Accept-Language`, even when the page exists only in the other language. The reader then receives the `404` with a link to the translation, and chooses.
 - Every page is public. A page whose `scope` is not `public` answers `404`, like a missing page, and is left out of every listing. Drafts are an open question (section 17).
 - **Normal form** (as today): lowercase; no trailing or repeated slashes; no `index` segment (`/en/blog/index` becomes `/en/blog`); characters other than letters, digits, `-` and `/` are removed, so a link pasted with a trailing `)` or `...` still finds its page. A query string is ignored (section 2).
 - These rules keep the current behaviour, with three changes: non-public pages answer `404` instead of `403`, paths that break a URL rule answer `400` instead of `500`, and `HEAD` is answered instead of `405`.
-- The `404` responses render the same template, so they show the site's frame in the right language. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
+- The `400` and `404` responses render the same template, so they show the site's frame in the right language, with a link to the home page. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
 
 ### 5.2 Content negotiation
 
@@ -214,7 +214,7 @@ X-Robots-Tag: noindex
 Link: <https://example.com/en/blog/post>; rel="canonical"
 ```
 
-- A missing page requested as markdown returns `404` with a short plain-text body. Requested as HTML, it renders the template (section 5.1).
+- A missing page or a path that breaks a URL rule, requested as markdown, returns its `404` or `400` with a short plain-text body. Requested as HTML, it renders the template (section 5.1).
 - The HTML response also carries `Vary: Accept`. Each representation has its own `ETag`.
 - HTML pages advertise the markdown representation with `<link rel="alternate" type="text/markdown" href="…">`, pointing to the same URL.
 - Coding agents request markdown first. Browsers, and the chat assistants tested, request HTML.
@@ -226,6 +226,7 @@ Link: <https://example.com/en/blog/post>; rel="canonical"
 | Response | `Cache-Control` | Reason |
 |---|---|---|
 | Pages (`200`, `404`, HTML or markdown) | `no-cache`, with the `ETag` of section 3.3 | Content can change at any time under the same URL. The browser keeps a copy and revalidates it on every use; an unchanged page costs a `304` with no body. |
+| Path that breaks a URL rule (`400`) | `no-store` | Nothing to keep. |
 | `/static/…` | `public, max-age=31536000, immutable` | File names contain a hash of their content, so changed content gets a new name. The browser never revalidates. |
 | `/assets/…` | `no-cache`, with an `ETag` | A media file can change under the same name (`cv.pdf`), so it follows the page rule. |
 | Redirect without language | `no-cache` | The destination depends on the reader. |
@@ -285,19 +286,19 @@ The backend passes data and the article rendered by the renderer only. All other
 
 | Variable | Type | Notes |
 |---|---|---|
-| `page.kind` | `"page"` or `"not_found"` | |
+| `page.kind` | `"page"`, `"not_found"` or `"invalid_url"` | For `invalid_url`, the URLs below (`url`, `default_url`, `languages`) are those of the home page, so the refused path never enters the context |
 | `page.lang` | `"en"` or `"fr"` | Also used for `<html lang>` and to pick interface strings |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
 | `page.default_url` | string | The URL without language (`https://example.com/blog/post`), used for `hreflang="x-default"`: it redirects by language |
 | `page.type` | string | From front matter (`blog`, ...); `website` when absent. The template maps it to `og:type` (`article` or `website`) |
-| `page.title` | string | From front matter. For `not_found`, empty: the template uses its own text |
+| `page.title` | string | From front matter. Empty for the other kinds: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
 | `page.image` | `{url, alt, width, height, type}` or `None` | From front matter; absolute URL |
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
-| `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for `not_found` |
+| `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for the other kinds |
 | `page.languages` | list of `{lang, url, exists}` | One entry per supported language, in a fixed order: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
-| `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for `not_found` |
+| `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for the other kinds |
 
 Rules:
 
@@ -380,7 +381,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <script type="application/ld+json">{{ ld | tojson }}</script>
   {% endif %}
   {% else %}
-  <title>{{ t.not_found_title }} · {{ site.name }}</title>
+  <title>{{ t.invalid_url_title if page.kind == "invalid_url" else t.not_found_title }} · {{ site.name }}</title>
   <meta name="robots" content="noindex">
   {% endif %}
   <meta name="chatbot-origin" content="__CHATBOT_ORIGIN__">
@@ -408,6 +409,10 @@ The template decides the presentation: markup, separators, styling and the JSON-
     {% endif %}
     {% if page.kind == "page" %}
     <article id="article">{{ page.html | safe }}</article>
+    {% elif page.kind == "invalid_url" %}
+    <h1>{{ t.invalid_url_title }}</h1>
+    <p>{{ t.invalid_url_text }}</p>
+    <p><a href="/{{ page.lang }}/home">{{ t.back_home }}</a></p>
     {% else %}
     {% set elsewhere = page.languages | rejectattr("lang", "equalto", page.lang) | selectattr("exists") | list %}
     {% if elsewhere %}
@@ -417,8 +422,8 @@ The template decides the presentation: markup, separators, styling and the JSON-
     {% else %}
     <h1>{{ t.not_found_title }}</h1>
     <p>{{ t.not_found_text }}</p>
-    <p><a href="/{{ page.lang }}/home">{{ t.back_home }}</a></p>
     {% endif %}
+    <p><a href="/{{ page.lang }}/home">{{ t.back_home }}</a></p>
     {% endif %}
   </main>
   <footer>
@@ -576,7 +581,7 @@ None changes the URL.
 
 ### 8.5 Interface strings
 
-Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, both error pages' titles, text and links, the chat's title, greeting, placeholder, button, error and "not available" texts, the copy button's label, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4), into the islands, and into the renderer (the labels of section 7.2). The backend's locale files retire.
+Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, the error pages' titles, text and links (invalid address, missing page, translation only), the chat's title, greeting, placeholder, button, error and "not available" texts, the copy button's label, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4), into the islands, and into the renderer (the labels of section 7.2). The backend's locale files retire.
 
 The backend handles languages only as codes (`en`, `fr`, ...). Everything shown to readers about a language belongs to the catalogue: its name (written in that language, such as "Français"), its `og:locale` value and the interface translations. A code that the catalogue lacks fails the backend's startup render, so a language is added completely or not at all: the code in the backend's supported list, the catalogue entries in the frontend, then the content.
 
@@ -733,7 +738,7 @@ Content media move to object storage later.
 | Header policy | Page responses carry a header policy containing only `frame-ancestors` |
 | Frontend configuration | The init step fills every placeholder, and fails on a missing or invalid value |
 | Screen sizes | The smoke test also runs at a phone width (390 px): no horizontal page scroll, navigation reachable, chat closed |
-| Routing | Normal-form redirects, ignored query strings, `HEAD`, each URL rule (`400`, on a page and on a path without language), a trailing `...` removed, health endpoints |
+| Routing | Normal-form redirects, ignored query strings, `HEAD`, each URL rule (`400`, in the path's language, or the preferred one without it, and never showing the path), a trailing `...` removed, health endpoints |
 
 ## 15. Development
 
