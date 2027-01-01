@@ -286,10 +286,9 @@ The backend passes data and the article rendered by the renderer only. All other
 
 | Variable | Type | Notes |
 |---|---|---|
-| `page.kind` | `"page"`, `"not_found"` or `"invalid_url"` | For `invalid_url`, the URLs below (`url`, `default_url`, `languages`) are those of the home page, so the refused path never enters the context |
+| `page.kind` | `"page"`, `"not_found"` or `"invalid_url"` | For `invalid_url`, the URLs below (`url`, `languages`) are those of the home page, so the refused path never enters the context |
 | `page.lang` | `"en"` or `"fr"` | Also used for `<html lang>` and to pick interface strings |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
-| `page.default_url` | string | The URL without language (`https://example.com/blog/post`), used for `hreflang="x-default"`: it redirects by language |
 | `page.type` | string | From front matter (`blog`, ...); `website` when absent. The template maps it to `og:type` (`article` or `website`) |
 | `page.title` | string | From front matter. Empty for the other kinds: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
@@ -297,7 +296,7 @@ The backend passes data and the article rendered by the renderer only. All other
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for the other kinds |
-| `page.languages` | list of `{lang, url, exists}` | One entry per supported language, in a fixed order: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
+| `page.languages` | list of `{lang, url, exists}` | One entry per supported language, always in the same order, English first: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist, the first of them also as `x-default`), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for the other kinds |
 
 Rules:
@@ -363,7 +362,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
   {% for l in page.languages | selectattr("exists") %}
   <link rel="alternate" hreflang="{{ l.lang }}" href="{{ l.url }}" vite-ignore>
   {% endfor %}
-  <link rel="alternate" hreflang="x-default" href="{{ page.default_url }}" vite-ignore>
+  <link rel="alternate" hreflang="x-default" href="{{ (page.languages | selectattr('exists') | first).url }}" vite-ignore>
   <meta property="og:type" content="{{ 'article' if page.type == 'blog' else 'website' }}">
   <meta property="og:title" content="{{ page.title }}">
   <meta property="og:locale" content="{{ t.og_locale }}">
@@ -702,7 +701,7 @@ Requirements the template and the backend meet together:
 
 - **Tags:**
   - `<title>`, meta description, canonical;
-  - `hreflang` for every language of the page plus `x-default`;
+  - `hreflang` for every language of the page, plus `x-default`, the version for readers of any other language: the English page, or the French one when there is no English page. It is never the URL without language, whose redirect sends a crawler (no `Accept-Language`) to English, a `404` for a page that exists only in French;
   - Open Graph: `og:type`, `og:title`, `og:description`, `og:url`, `og:site_name`, `og:locale` (`en_CA`, `fr_CA`), `og:locale:alternate`, and `og:image` with `:width`, `:height`, `:alt`, `:type`;
   - `twitter:card` (`summary_large_image`);
   - JSON-LD `BlogPosting` for `type: blog` pages, with headline, author, and the dates and image when present (section 6.3);
