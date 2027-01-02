@@ -295,7 +295,7 @@ The backend passes data and the article rendered by the renderer only. All other
 | `page.type` | string | A schema.org type, from front matter: `BlogPosting` or `WebPage`. The template uses it as is in the JSON-LD and derives the more general `og:type` from it (`website` for `WebPage`, `article` for the others) |
 | `page.title` | string | From front matter. Empty for the other kinds: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
-| `page.image` | `{url, alt, width, height, type}` or `None` | From front matter; absolute URL |
+| `page.image` | `{url, alt, width, height, type}` or `None` | From front matter; absolute URL. `None` also when the file cannot be read (section 6.3) |
 | `page.published` | ISO 8601 date or `None` | From front matter. A `BlogPosting` without it is a draft: the template shows the banner and `noindex` |
 | `page.updated` | ISO 8601 date or `None` | From front matter |
 | `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for the other kinds |
@@ -331,16 +331,16 @@ image_alt: The experiments page, seen as the guest user
 | `description` | string | for a `BlogPosting` with `published` | 1 to 256 characters |
 | `published` | date | no | `YYYY-MM-DD`, on a `BlogPosting` only. Without it, the article is a draft (section 5.1) |
 | `updated` | date | no | `YYYY-MM-DD`. On a `BlogPosting`, needs `published` and is not before it |
-| `image` | string | no | The path of a PNG or JPEG file that exists under `/assets/` (section 12 gives its dimensions) |
+| `image` | string | no | A path under `/assets/` ending in `.png`, `.jpg` or `.jpeg` (section 12 gives the file's dimensions) |
 | `image_alt` | string | with `image` | 1 to 256 characters; refused without `image` |
 
 - **Any other field is refused**, so a misspelled name is an error rather than a value silently ignored.
 - **`type`** is a schema.org type, the most specific of the vocabularies that describe a page, so the others derive from it. `BlogPosting` is an article; every other page, including the section pages that introduce articles, is a `WebPage`. A new kind of article, such as `ScholarlyArticle`, is one more accepted value and changes nothing in the template. It is required, so that an article is never published as an ordinary page by omission.
-- **`image`:** the backend resolves it to an absolute URL and supplies its dimensions and type (read once from the file and cached).
+- **`image`:** the backend resolves it to an absolute URL and supplies its dimensions and type, read from the file and kept until the file changes, as for pages (section 3.4). A missing or unreadable file is not an error of the page: `page.image` is `None`, the article is served without a preview image, and the failure is logged. The check before publication (below) does report it.
 
 **Parsing.** The backend separates the front matter from the body with `python-frontmatter` (YAML through PyYAML's safe loader) and validates it with a pydantic model in strict mode, so YAML's implicit conversions are errors too (`title: no` is a boolean, `title: 2026` a number: both need quotes). An error names the file and the field. The renderer receives the body only. When content moves to the database, the same model validates the stored metadata, and only the file loader of section 3.4 knows about front matter.
 
-**Checked before publication.** The backend provides a command that loads every page of a directory and lists the errors. The CI of website-contents runs it, so an invalid page is caught in its pull request and not by a reader.
+**Checked before publication.** The backend provides a command that loads every page of a directory and lists the errors, missing images included. The CI of website-contents runs it, so an invalid page is caught in its pull request and not by a reader.
 
 **Breadcrumbs.** The backend derives `page.breadcrumbs` from the content tree through the content source (section 3.4), for every kind of page, not only articles:
 
@@ -740,7 +740,7 @@ Content media move to object storage later.
 | Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup. The hash in the page policy matches the inline script in the rendered output |
 | Content corpus | The frontend's CI renders every page of website-contents with the renderer and compares the result with the committed output, so a dependency update or a dialect change that alters an article shows in its pull request. A reference page also exercises every row of section 7.2, code containing `$` and backticks, prose with dollar amounts, and invalid TeX |
 | Content source | A saved file is seen at the next request; a page added, moved or removed; a new revision switched in while requests run; an unchanged file is neither read nor rendered again |
-| Front matter | Each rule of section 6.3, and the message that names the file and the field; an invalid page answers `404` and the others are served |
+| Front matter | Each rule of section 6.3, and the message that names the file and the field; an invalid page answers `404` and the others are served; a page whose image is missing is served without it |
 | Drafts | Banner and `noindex`; absent from the sitemap, the search, and the language switch and `hreflang` links of its translation |
 | Renderer interface | Both CIs test `POST /render` as described in section 6.5: the size limit (`413`), the time limit (`503`, then the next render succeeds), an unknown language (`400`), labels in each language, the heading identifier rule (section 7.2) |
 | Adversarial inputs | The frontend's CI renders a set of pathological inputs at the size limit (section 7.3); each finishes well under the time limit |
