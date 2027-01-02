@@ -296,7 +296,7 @@ The backend passes data and the article rendered by the renderer only. All other
 | `page.published` | ISO 8601 string or `None` | From front matter |
 | `page.updated` | ISO 8601 string or `None` | From front matter |
 | `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for the other kinds |
-| `page.languages` | list of `{lang, url, exists}` | One entry per supported language, always in the same order, English first: the same path in that language, and whether the page exists there. The requested language is `page.lang`. The template derives the `hreflang` links (entries that exist, the first of them also as `x-default`), the links of the `404` page (other entries that exist) and the language switch (every other entry) from this list, so adding a language changes no variable |
+| `page.languages` | mapping of language to URL | The languages in which the page exists, English first, e.g. `{"en": "https://example.com/en/blog/post", "fr": "https://example.com/fr/blog/post"}`. The template derives the `hreflang` links from it (the first is also `x-default`), the links of the `404` page and the language switch, which shows the catalogue's other languages as unavailable. Adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for the other kinds |
 
 Rules:
@@ -359,10 +359,10 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <meta name="description" content="{{ page.description or t.site_description }}">
   <link rel="canonical" href="{{ page.url }}" vite-ignore>
   <link rel="alternate" type="text/markdown" href="{{ page.url }}" vite-ignore>
-  {% for l in page.languages | selectattr("exists") %}
-  <link rel="alternate" hreflang="{{ l.lang }}" href="{{ l.url }}" vite-ignore>
+  {% for lang, url in page.languages.items() %}
+  <link rel="alternate" hreflang="{{ lang }}" href="{{ url }}" vite-ignore>
   {% endfor %}
-  <link rel="alternate" hreflang="x-default" href="{{ (page.languages | selectattr('exists') | first).url }}" vite-ignore>
+  <link rel="alternate" hreflang="x-default" href="{{ page.languages.values() | first }}" vite-ignore>
   <meta property="og:type" content="{{ 'website' if page.type == 'WebPage' else 'article' }}">
   <meta property="og:title" content="{{ page.title }}">
   <meta property="og:locale" content="{{ t.og_locale }}">
@@ -390,9 +390,9 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <header>
     {# real links: site name (home), Blog, __GRAFANA_URL__, __MLFLOW_URL__ #}
     <nav aria-label="{{ t.languages }}">
-      {% for l in page.languages | rejectattr("lang", "equalto", page.lang) %}
-      {% if l.exists %}<a href="{{ l.url }}" hreflang="{{ l.lang }}" lang="{{ l.lang }}">{{ l.lang }}</a>
-      {% else %}<span aria-disabled="true" lang="{{ l.lang }}">{{ l.lang }}</span>{% endif %}
+      {% for lang in strings if lang != page.lang %}
+      {% if lang in page.languages %}<a href="{{ page.languages[lang] }}" hreflang="{{ lang }}" lang="{{ lang }}">{{ lang }}</a>
+      {% else %}<span aria-disabled="true" lang="{{ lang }}">{{ lang }}</span>{% endif %}
       {% endfor %}
     </nav>
   </header>
@@ -413,11 +413,10 @@ The template decides the presentation: markup, separators, styling and the JSON-
     <p>{{ t.invalid_url_text }}</p>
     <p><a href="/{{ page.lang }}/home">{{ t.back_home }}</a></p>
     {% else %}
-    {% set elsewhere = page.languages | rejectattr("lang", "equalto", page.lang) | selectattr("exists") | list %}
-    {% if elsewhere %}
+    {% if page.languages %}
     <h1>{{ t.translation_only_title }}</h1>
     <p>{{ t.translation_only_text }}</p>
-    <ul>{% for l in elsewhere %}<li><a href="{{ l.url }}" hreflang="{{ l.lang }}" lang="{{ l.lang }}">{{ t.read_in[l.lang] }}</a></li>{% endfor %}</ul>
+    <ul>{% for lang, url in page.languages.items() %}<li><a href="{{ url }}" hreflang="{{ lang }}" lang="{{ lang }}">{{ t.read_in[lang] }}</a></li>{% endfor %}</ul>
     {% else %}
     <h1>{{ t.not_found_title }}</h1>
     <p>{{ t.not_found_text }}</p>
