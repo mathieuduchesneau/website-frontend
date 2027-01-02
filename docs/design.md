@@ -83,6 +83,7 @@ Static file names are hashed, so a page always asks for the exact files of the b
 
 - **During a rollout (version skew)**, the old and the new unit both serve traffic for a few seconds. A page from one release can request its files from a unit of the other release and receive `404`. A page opened before a release can also request a lazily loaded file after the old unit is gone. Draining and surge settings shorten the window but cannot close it: a rollout that adds the new unit before removing the old one has two healthy units by design.
 - **After a release**, a browser revalidating a cached page could keep it if the server answered `304 Not Modified` for unchanged markdown.
+- **After a content update**, the same skew exists between units, because each one pulls the contents on its own (every 30 s). It affects whatever takes a second request: an image of a new article, or the link to that article from a section page, can answer `404` if the request reaches a unit that does not have it yet. This is accepted: it lasts at most one pull interval, and reloading is enough. A published media file is never deleted or changed under the same name, so older pages keep their images. For images, object storage (section 13) removes the skew.
 
 Rules:
 
