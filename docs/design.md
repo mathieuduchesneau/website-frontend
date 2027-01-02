@@ -289,7 +289,7 @@ The backend passes data and the article rendered by the renderer only. All other
 | `page.kind` | `"page"`, `"not_found"` or `"invalid_url"` | For `invalid_url`, the URLs below (`url`, `languages`) are those of the home page, so the refused path never enters the context |
 | `page.lang` | `"en"` or `"fr"` | Also used for `<html lang>` and to pick interface strings |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
-| `page.type` | string | From front matter (`blog`, ...); `website` when absent. The template maps it to `og:type` (`article` or `website`) |
+| `page.type` | string | A schema.org type, from front matter: `BlogPosting`, or `WebPage` when absent. The template uses it as is in the JSON-LD and derives the more general `og:type` from it (`website` for `WebPage`, `article` for the others) |
 | `page.title` | string | From front matter. Empty for the other kinds: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
 | `page.image` | `{url, alt, width, height, type}` or `None` | From front matter; absolute URL |
@@ -312,7 +312,7 @@ Current fields are `type`, `scope` and `title`. Every page is public; a non-publ
 ```yaml
 ---
 scope: public
-type: blog
+type: BlogPosting
 title: Giving MLflow a guest user
 short_title: MLflow guest user
 description: How a read-only guest account lets visitors explore an MLflow server.
@@ -327,7 +327,7 @@ updated: 2026-12-22
 
 The backend resolves `image` to an absolute URL and supplies its dimensions and type (read once from the file and cached).
 
-`type: blog` marks articles and the section pages that introduce them; both receive article metadata (section 12). Metadata fields without a value, such as a missing `published`, are omitted rather than sent empty.
+`type` is a schema.org type, the most specific of the vocabularies that describe a page, so the others derive from it. `BlogPosting` marks articles and the section pages that introduce them; both receive article metadata (section 12). The model accepts the types in use; a new kind of article, such as `ScholarlyArticle`, is one more accepted value and changes nothing in the template. Metadata fields without a value, such as a missing `published`, are omitted rather than sent empty.
 
 `short_title` is a shorter form of the title, for places with little room, such as breadcrumbs. When absent, `title` is used.
 
@@ -363,15 +363,15 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <link rel="alternate" hreflang="{{ l.lang }}" href="{{ l.url }}" vite-ignore>
   {% endfor %}
   <link rel="alternate" hreflang="x-default" href="{{ (page.languages | selectattr('exists') | first).url }}" vite-ignore>
-  <meta property="og:type" content="{{ 'article' if page.type == 'blog' else 'website' }}">
+  <meta property="og:type" content="{{ 'website' if page.type == 'WebPage' else 'article' }}">
   <meta property="og:title" content="{{ page.title }}">
   <meta property="og:locale" content="{{ t.og_locale }}">
   {% if page.image %}
   <meta property="og:image" content="{{ page.image.url }}" vite-ignore>
   {% endif %}
   {# ... remaining Open Graph and Twitter tags ... #}
-  {% if page.type == "blog" %}
-  {% set ld = {"@context": "https://schema.org", "@type": "BlogPosting",
+  {% if page.type != "WebPage" %}
+  {% set ld = {"@context": "https://schema.org", "@type": page.type,
                "headline": page.title, "mainEntityOfPage": page.url, "inLanguage": page.lang,
                "author": {"@type": "Person", "name": site.name, "url": site.origin}} %}
   {% if page.published %}{% set _ = ld.update({"datePublished": page.published}) %}{% endif %}
@@ -704,7 +704,7 @@ Requirements the template and the backend meet together:
   - `hreflang` for every language of the page, plus `x-default`, the version for readers of any other language: the English page, or the French one when there is no English page. It is never the URL without language, whose redirect sends a crawler (no `Accept-Language`) to English, a `404` for a page that exists only in French;
   - Open Graph: `og:type`, `og:title`, `og:description`, `og:url`, `og:site_name`, `og:locale` (`en_CA`, `fr_CA`), `og:locale:alternate`, and `og:image` with `:width`, `:height`, `:alt`, `:type`;
   - `twitter:card` (`summary_large_image`);
-  - JSON-LD `BlogPosting` for `type: blog` pages, with headline, author, and the dates and image when present (section 6.3);
+  - JSON-LD for every page whose `type` is not `WebPage`, with that type, headline, author, and the dates and image when present (section 6.3);
   - JSON-LD `BreadcrumbList` when the page has breadcrumbs, so search results show the path by title.
 - **Attribute syntax:** double quotes, `property="og:…"`. Metadata sits early in `<head>`.
 - **Preview images:** 1200×630, PNG or JPEG, under 300 KB, absolute HTTPS URL, a new URL when the image changes (fetchers cache by URL). No SVG.
@@ -763,6 +763,7 @@ Content media move to object storage later.
    - the admonitions ported to `> [!TYPE] Title` (21 occurrences), and the two hand-written HTML admonitions (the DNS-01 article) to native ones, by a script; their types map to GitHub's five (hint to tip, attention to warning, danger and error to caution);
    - raw HTML replaced by author attributes where possible (images, links that open in a new tab), and styled blocks by layout blocks (`::: center`, `::: link-row`);
    - dollar amounts written `\$`;
+   - `type: blog` replaced by `type: BlogPosting`;
    - the page that documents the markdown syntax rewritten for the new renderer;
    - `short_title` on section pages, whose titles are long.
 5. **Deployment:** the unit described in section 3.2, renderer included, with its probes (section 3.8) and network policy, on a pre-production environment first.
