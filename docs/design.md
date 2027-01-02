@@ -70,7 +70,7 @@ deployment unit "website"
 - **The deployment pins the same frontend tag for the init step, the renderer and the frontend container**, so the template, the stylesheets and the renderer that produces the markup they style always come from one release.
 - The renderer is a native sidecar: it starts, and passes its startup probe, before the backend starts (section 3.8).
 
-- **git-sync** (a native sidecar, as today) publishes each new revision by switching a `current` symbolic link to a complete checkout, so the backend never sees a half-written tree. The backend rebuilds its content index when that link changes (section 3.4).
+- **git-sync** (a native sidecar, as today) publishes each new revision by switching a `current` symbolic link to a complete checkout, so the backend never sees a half-written tree. The backend reads the files through that link and knows nothing else of git-sync (section 3.4).
 - The init step fills the template's configuration placeholders (section 3.7) while copying it.
 - The init step runs to completion before both containers start, so the template is always present when the backend starts. The backend needs no retry logic.
 - The scratch volume lives and dies with the unit. Every new unit starts with the template of the frontend image it runs.
@@ -94,21 +94,23 @@ Rules:
 
 ### 3.4 Content source
 
-The backend reads content through a single interface: list the pages (language, path, metadata, last update) and get one page. The page handler, `page.languages`, `sitemap.xml` and `/api/search` use only this interface.
+The backend reads content through a single object that behaves like a read-only dictionary: its keys are a language and a path, its values are pages (metadata, markdown, rendered HTML). The page handler, `page.languages`, the breadcrumbs, `sitemap.xml` and `/api/search` use only this object.
 
-- **Today:** the markdown files, indexed in memory at startup and rebuilt when git-sync switches to a new revision (the backend checks the `current` link's target at most every few seconds). The rebuild happens off the request path; requests keep using the previous index until the new one is complete.
-- **Rendered HTML** is kept in a cache keyed by a hash of the page body. The index holds metadata only, so rebuilding it never waits for rendering. A page missing from the cache is rendered when it is first requested (a few milliseconds; concurrent requests for the same page share one render), and after each rebuild the backend renders the new and changed pages in the background, so readers rarely wait for a render.
-- **Failures stay local to a page.** When a page cannot be rendered (the renderer is unavailable, or the render exceeds its limit), the backend serves the page's last rendered version if it has one, and otherwise answers `503` with `Retry-After` for that page alone. Every other page, the index, content updates and the unit's readiness are unaffected; the failure is logged.
+- **Today:** the markdown files. Looking up a page checks its file's modification time and size. If they have not changed since the last lookup, the page in memory is returned; otherwise the file is read and validated again (section 6.3). A file that does not exist is a missing key. An edit is therefore visible at the next request, with no background task, no startup scan and nothing to configure, and it works the same way for a file saved in development and for a new revision published in production.
+- **Listing the pages** (the sitemap, the search) walks the directory and looks up each page the same way.
+- **Memory is bounded:** only existing files are kept, never the paths that were asked for.
+- **Rendered HTML** is kept with a hash of the markdown it came from, so a file written again with the same content is not rendered again. A page is rendered when it is first requested (a few milliseconds; concurrent requests for the same page share one render).
+- **Failures stay local to a page.** When a page cannot be rendered (the renderer is unavailable, or the render exceeds its limit), the backend serves the page's last rendered version if it has one, and otherwise answers `503` with `Retry-After` for that page alone. A page whose front matter is invalid answers `404`. Every other page and the unit's readiness are unaffected; the failure is logged with the file's name.
 - **Media** (`/assets/`, and the image dimensions of section 6.3) are read from the same content tree, outside this interface, until they move to object storage (section 13).
 - **Later:** the database. Replacing the source changes no URL, response or template variable.
-- **`sitemap.xml`** is generated from the interface, kept in memory, rebuilt when content changes, and served with an `ETag`. `lastmod` comes from each page's `updated` value, never from the current date.
+- **`sitemap.xml`** is generated from the listing on request and served with an `ETag`. `lastmod` is the page's `updated` date, or `published`; it is omitted when the page has neither, and never comes from the current date or from the file.
 
 ### 3.5 Page request
 
 ```
 browser ──GET /en/blog/post──▶ reverse proxy ──▶ backend
                                                  1. resolve path
-                                                 2. read markdown + front matter
+                                                 2. look the page up (section 3.4)
                                                  3. take the article HTML from the cache, or have the renderer render it
                                                  4. render the template with data
 browser ◀──── HTML: frame, <head> metadata, article ────┘
@@ -157,7 +159,7 @@ Today the probes request `/en/home`, which ties the unit's health to one content
 
 | Container | Readiness | Liveness |
 |---|---|---|
-| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer answers its health check (section 6.5), and the content index is built. Rendering is not awaited: one page that fails to render must not keep the site from serving | `GET /healthz/live`: `200` while the process serves requests |
+| backend | `GET /healthz/ready`: `200` once the template has passed the startup checks (section 6.1), the renderer answers its health check (section 6.5), and the content directory is readable. Rendering is not awaited: one page that fails to render must not keep the site from serving | `GET /healthz/live`: `200` while the process serves requests |
 | frontend | `GET /healthz` on nginx: `200` | same |
 | renderer | Startup probe: a command in the container (`/renderer healthcheck`, the renderer binary as a client) that calls `GET /healthz` on localhost, since the kubelet cannot reach a localhost-only port | The same command |
 
@@ -192,14 +194,15 @@ The health paths are not pages: they are excluded from the sitemap and from the 
 | Page found, cannot be rendered and never was (section 3.4) | `503` with `Retry-After` | n/a: a short plain error, not cached |
 | Path without language, page exists in either language | `307` to the preferred language | n/a |
 | Path not in normal form, page exists | `307` to the normal form | n/a |
-| Page missing, translation exists | `404` | `page.kind = "not_found"`, with links to the languages where the page exists |
+| Page missing, published in another language | `404` | `page.kind = "not_found"`, with links to the languages where the page is published |
 | Page missing (with or without language in the path) | `404` | `page.kind = "not_found"` |
 
 - **URL rules.** Every page's path is at most 256 characters long and 5 segments deep, language included, and holds no `..` segment, backslash or control character. The backend checks the decoded path before anything else, so a path that breaks a rule never reaches the language redirect, the caches or the disk, and all later work is bounded. The language of the answer is the path's first segment when it is a supported language, otherwise the preferred one. The refused path is written to the log, escaped, with the rule it breaks; never to the page. A path that follows the rules but has no page is a `404`.
 - The redirect always uses the language preferred by `Accept-Language`, even when the page exists only in the other language. The reader then receives the `404` with a link to the translation, and chooses.
-- Every page is public. A page whose `scope` is not `public` answers `404`, like a missing page, and is left out of every listing. Drafts are an open question (section 17).
+- Every page is public; there is no private page. Text that must stay private is not in the published contents.
+- **Drafts.** A `BlogPosting` without a `published` date is a draft. It is found only at its own address, where it answers `200` with a banner and `noindex`. Nothing leads to it: it is absent from the sitemap, the search and `page.languages`. It is unlisted, not secret.
 - **Normal form** (as today): lowercase; no trailing or repeated slashes; no `index` segment (`/en/blog/index` becomes `/en/blog`); characters other than letters, digits, `-` and `/` are removed, so a link pasted with a trailing `)` or `...` still finds its page. A query string is ignored (section 2).
-- These rules keep the current behaviour, with three changes: non-public pages answer `404` instead of `403`, paths that break a URL rule answer `400` instead of `500`, and `HEAD` is answered instead of `405`.
+- These rules keep the current behaviour, with three changes: there are no non-public pages (`scope` is removed, with its `403`), paths that break a URL rule answer `400` instead of `500`, and `HEAD` is answered instead of `405`.
 - The `400` and `404` responses render the same template, so they show the site's frame in the right language, with a link to the home page. They carry no page-specific `og:` metadata and carry `<meta name="robots" content="noindex">`.
 
 ### 5.2 Content negotiation
@@ -289,14 +292,14 @@ The backend passes data and the article rendered by the renderer only. All other
 | `page.kind` | `"page"`, `"not_found"` or `"invalid_url"` | For `invalid_url`, the URLs below (`url`, `languages`) are those of the home page, so the refused path never enters the context |
 | `page.lang` | `"en"` or `"fr"` | Also used for `<html lang>` and to pick interface strings |
 | `page.url` | string | Canonical URL, e.g. `https://example.com/en/blog/post` |
-| `page.type` | string | A schema.org type, from front matter: `BlogPosting`, or `WebPage` when absent. The template uses it as is in the JSON-LD and derives the more general `og:type` from it (`website` for `WebPage`, `article` for the others) |
+| `page.type` | string | A schema.org type, from front matter: `BlogPosting` or `WebPage`. The template uses it as is in the JSON-LD and derives the more general `og:type` from it (`website` for `WebPage`, `article` for the others) |
 | `page.title` | string | From front matter. Empty for the other kinds: the template uses its own text |
 | `page.description` | string or `None` | From front matter; the template falls back to a site description |
 | `page.image` | `{url, alt, width, height, type}` or `None` | From front matter; absolute URL |
-| `page.published` | ISO 8601 string or `None` | From front matter |
-| `page.updated` | ISO 8601 string or `None` | From front matter |
+| `page.published` | ISO 8601 date or `None` | From front matter. A `BlogPosting` without it is a draft: the template shows the banner and `noindex` |
+| `page.updated` | ISO 8601 date or `None` | From front matter |
 | `page.html` | string | The page body as returned by the renderer (section 6.5). Empty for the other kinds |
-| `page.languages` | mapping of language to URL | The languages in which the page exists, English first, e.g. `{"en": "https://example.com/en/blog/post", "fr": "https://example.com/fr/blog/post"}`. The template derives the `hreflang` links from it (the first is also `x-default`), the links of the `404` page and the language switch, which shows the catalogue's other languages as unavailable. Adding a language changes no variable |
+| `page.languages` | mapping of language to URL | The languages in which the page is published, English first, e.g. `{"en": "https://example.com/en/blog/post", "fr": "https://example.com/fr/blog/post"}`. The template derives the `hreflang` links from it (the first is also `x-default`; a draft has none), the links of the `404` page and the language switch, which shows the catalogue's other languages as unavailable. Adding a language changes no variable |
 | `page.breadcrumbs` | list of `{label, url}` | The page's ancestors that exist as pages, from the top of the tree down to the page itself (last entry). Empty when the page has no such ancestor, and for the other kinds |
 
 Rules:
@@ -307,29 +310,37 @@ Rules:
 
 ### 6.3 Front matter
 
-Current fields are `type`, `scope` and `title`. Every page is public; a non-public `scope` answers `404` until drafts are decided (section 17). Version 1.0 adds optional fields:
-
 ```yaml
 ---
-scope: public
 type: BlogPosting
 title: Giving MLflow a guest user
 short_title: MLflow guest user
 description: How a read-only guest account lets visitors explore an MLflow server.
-image: /assets/png/mlflow-guest-cover.png
-image_alt: The experiments page, seen as the guest user
 published: 2026-12-20
 updated: 2026-12-22
+image: /assets/png/mlflow-guest-cover.png
+image_alt: The experiments page, seen as the guest user
 ---
 ```
 
-**Parsing.** The backend separates the front matter from the body with `python-frontmatter` (YAML through PyYAML's safe loader) and validates it with a pydantic model, which rejects unknown values with an error naming the file and catches YAML's implicit conversions (`no` read as `false`, a bare date read as a date). The renderer receives the body only. When content moves to the database, the same model validates the stored metadata, and only the file loader of section 3.4 knows about front matter.
+| Field | Type | Required | Accepted values |
+|---|---|---|---|
+| `type` | string | yes | `WebPage`, `BlogPosting` |
+| `title` | string | yes | 1 to 128 characters |
+| `short_title` | string | no | 1 to 32 characters. For places with little room, such as breadcrumbs, which use `title` when it is absent |
+| `description` | string | for a `BlogPosting` with `published` | 1 to 256 characters |
+| `published` | date | no | `YYYY-MM-DD`, on a `BlogPosting` only. Without it, the article is a draft (section 5.1) |
+| `updated` | date | no | `YYYY-MM-DD`. On a `BlogPosting`, needs `published` and is not before it |
+| `image` | string | no | The path of a PNG or JPEG file that exists under `/assets/` (section 12 gives its dimensions) |
+| `image_alt` | string | with `image` | 1 to 256 characters; refused without `image` |
 
-The backend resolves `image` to an absolute URL and supplies its dimensions and type (read once from the file and cached).
+- **Any other field is refused**, so a misspelled name is an error rather than a value silently ignored.
+- **`type`** is a schema.org type, the most specific of the vocabularies that describe a page, so the others derive from it. `BlogPosting` is an article; every other page, including the section pages that introduce articles, is a `WebPage`. A new kind of article, such as `ScholarlyArticle`, is one more accepted value and changes nothing in the template. It is required, so that an article is never published as an ordinary page by omission.
+- **`image`:** the backend resolves it to an absolute URL and supplies its dimensions and type (read once from the file and cached).
 
-`type` is a schema.org type, the most specific of the vocabularies that describe a page, so the others derive from it. `BlogPosting` marks articles and the section pages that introduce them; both receive article metadata (section 12). The model accepts the types in use; a new kind of article, such as `ScholarlyArticle`, is one more accepted value and changes nothing in the template. Metadata fields without a value, such as a missing `published`, are omitted rather than sent empty.
+**Parsing.** The backend separates the front matter from the body with `python-frontmatter` (YAML through PyYAML's safe loader) and validates it with a pydantic model in strict mode, so YAML's implicit conversions are errors too (`title: no` is a boolean, `title: 2026` a number: both need quotes). An error names the file and the field. The renderer receives the body only. When content moves to the database, the same model validates the stored metadata, and only the file loader of section 3.4 knows about front matter.
 
-`short_title` is a shorter form of the title, for places with little room, such as breadcrumbs. When absent, `title` is used.
+**Checked before publication.** The backend provides a command that loads every page of a directory and lists the errors. The CI of website-contents runs it, so an invalid page is caught in its pull request and not by a reader.
 
 **Breadcrumbs.** The backend derives `page.breadcrumbs` from the content tree through the content source (section 3.4), for every kind of page, not only articles:
 
@@ -345,6 +356,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
 ```html
 {# contract: 1.0 #}
 {% set t = strings[page.lang] %}
+{% set draft = page.type == "BlogPosting" and not page.published %}
 <!DOCTYPE html>
 <html lang="{{ page.lang }}">
 <head>
@@ -359,10 +371,14 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <meta name="description" content="{{ page.description or t.site_description }}">
   <link rel="canonical" href="{{ page.url }}" vite-ignore>
   <link rel="alternate" type="text/markdown" href="{{ page.url }}" vite-ignore>
+  {% if draft %}
+  <meta name="robots" content="noindex">
+  {% else %}
   {% for lang, url in page.languages.items() %}
   <link rel="alternate" hreflang="{{ lang }}" href="{{ url }}" vite-ignore>
   {% endfor %}
   <link rel="alternate" hreflang="x-default" href="{{ page.languages.values() | first }}" vite-ignore>
+  {% endif %}
   <meta property="og:type" content="{{ 'website' if page.type == 'WebPage' else 'article' }}">
   <meta property="og:title" content="{{ page.title }}">
   <meta property="og:locale" content="{{ t.og_locale }}">
@@ -370,11 +386,11 @@ The template decides the presentation: markup, separators, styling and the JSON-
   <meta property="og:image" content="{{ page.image.url }}" vite-ignore>
   {% endif %}
   {# ... remaining Open Graph and Twitter tags ... #}
-  {% if page.type != "WebPage" %}
+  {% if page.type != "WebPage" and not draft %}
   {% set ld = {"@context": "https://schema.org", "@type": page.type,
                "headline": page.title, "mainEntityOfPage": page.url, "inLanguage": page.lang,
+               "datePublished": page.published,
                "author": {"@type": "Person", "name": site.name, "url": site.origin}} %}
-  {% if page.published %}{% set _ = ld.update({"datePublished": page.published}) %}{% endif %}
   {% if page.updated %}{% set _ = ld.update({"dateModified": page.updated}) %}{% endif %}
   {% if page.image %}{% set _ = ld.update({"image": page.image.url}) %}{% endif %}
   <script type="application/ld+json">{{ ld | tojson }}</script>
@@ -407,6 +423,7 @@ The template decides the presentation: markup, separators, styling and the JSON-
     </nav>
     {% endif %}
     {% if page.kind == "page" %}
+    {% if draft %}<p role="note">{{ t.draft_banner }}</p>{% endif %}
     <article id="article">{{ page.html | safe }}</article>
     {% elif page.kind == "invalid_url" %}
     <h1>{{ t.invalid_url_title }}</h1>
@@ -579,7 +596,7 @@ None changes the URL.
 
 ### 8.5 Interface strings
 
-Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, the error pages' titles, text and links (invalid address, missing page, translation only), the chat's title, greeting, placeholder, button, error and "not available" texts, the copy button's label, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4), into the islands, and into the renderer (the labels of section 7.2). The backend's locale files retire.
+Interface strings (navigation labels, the breadcrumb label, the language switch's label and the per-language "read in" links, the footer's labels, the error pages' titles, text and links (invalid address, missing page, translation only), the chat's title, greeting, placeholder, button, error and "not available" texts, the draft banner, the copy button's label, the site description, the `og:locale` value) live in one catalogue in this repository, in English and French. The build compiles it into the template (the `strings` dictionary of section 6.4), into the islands, and into the renderer (the labels of section 7.2). The backend's locale files retire.
 
 The backend handles languages only as codes (`en`, `fr`, ...). Everything shown to readers about a language belongs to the catalogue: its name (written in that language, such as "Français"), its `og:locale` value and the interface translations. A code that the catalogue lacks fails the backend's startup render, so a language is added completely or not at all: the code in the backend's supported list, the catalogue entries in the frontend, then the content.
 
@@ -679,7 +696,7 @@ Version 1 is small; it grows with the features.
 
 | Endpoint | Purpose | Notes |
 |---|---|---|
-| `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the markdown files at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
+| `GET /api/search?q=…` | Site search | JSON. `X-Robots-Tag: noindex`. Scans the published pages at first; later the database's full-text search (per-language configuration), through the content source (section 3.4) |
 | `POST /api/render` (later) | Writer mode preview | Restricted to signed-in writers (section 9.4) and rate-limited per user. The backend checks the caller, then forwards the markdown (at most 512 KB) to the renderer (section 6.5) and returns its HTML. The preview is therefore rendered exactly like the published page |
 
 Later: comments, sessions, live updates and collaborative editing (WebSocket). The API is covered by the contract version (section 6.1): a breaking change to it is a major contract change.
@@ -700,14 +717,14 @@ Requirements the template and the backend meet together:
 
 - **Tags:**
   - `<title>`, meta description, canonical;
-  - `hreflang` for every language of the page, plus `x-default`, the version for readers of any other language: the English page, or the French one when there is no English page. It is never the URL without language, whose redirect sends a crawler (no `Accept-Language`) to English, a `404` for a page that exists only in French;
+  - `hreflang` for every language in which the page is published, plus `x-default`, the version for readers of any other language: the English page, or the French one when there is no English page. It is never the URL without language, whose redirect sends a crawler (no `Accept-Language`) to English, a `404` for a page that exists only in French;
   - Open Graph: `og:type`, `og:title`, `og:description`, `og:url`, `og:site_name`, `og:locale` (`en_CA`, `fr_CA`), `og:locale:alternate`, and `og:image` with `:width`, `:height`, `:alt`, `:type`;
   - `twitter:card` (`summary_large_image`);
-  - JSON-LD for every page whose `type` is not `WebPage`, with that type, headline, author, and the dates and image when present (section 6.3);
+  - JSON-LD for every published page whose `type` is not `WebPage`, with that type, headline, author, `published` date, and the `updated` date and image when present (section 6.3);
   - JSON-LD `BreadcrumbList` when the page has breadcrumbs, so search results show the path by title.
 - **Attribute syntax:** double quotes, `property="og:…"`. Metadata sits early in `<head>`.
 - **Preview images:** 1200×630, PNG or JPEG, under 300 KB, absolute HTTPS URL, a new URL when the image changes (fetchers cache by URL). No SVG.
-- **`sitemap.xml`:** lists every page in each language it exists in, with its alternates and `lastmod` (section 3.4). `robots.txt` points to it.
+- **`sitemap.xml`:** lists every page in each language it is published in, drafts excluded, with its alternates and `lastmod` (section 3.4). `robots.txt` points to it.
 
 ## 13. Media
 
@@ -722,6 +739,9 @@ Content media move to object storage later.
 |---|---|
 | Contract | The template renders against every fixture context under `StrictUndefined` (frontend CI), and against the backend's built-in context at startup. The hash in the page policy matches the inline script in the rendered output |
 | Content corpus | The frontend's CI renders every page of website-contents with the renderer and compares the result with the committed output, so a dependency update or a dialect change that alters an article shows in its pull request. A reference page also exercises every row of section 7.2, code containing `$` and backticks, prose with dollar amounts, and invalid TeX |
+| Content source | A saved file is seen at the next request; a page added, moved or removed; a new revision switched in while requests run; an unchanged file is neither read nor rendered again |
+| Front matter | Each rule of section 6.3, and the message that names the file and the field; an invalid page answers `404` and the others are served |
+| Drafts | Banner and `noindex`; absent from the sitemap, the search, and the language switch and `hreflang` links of its translation |
 | Renderer interface | Both CIs test `POST /render` as described in section 6.5: the size limit (`413`), the time limit (`503`, then the next render succeeds), an unknown language (`400`), labels in each language, the heading identifier rule (section 7.2) |
 | Adversarial inputs | The frontend's CI renders a set of pathological inputs at the size limit (section 7.3); each finishes well under the time limit |
 | One KaTeX version | The KaTeX release katex-rs follows equals the version of the `katex` package that provides the stylesheet and fonts |
@@ -748,7 +768,7 @@ Content media move to object storage later.
 1. **This document** is reviewed and merged.
 2. **Frontend:** scaffold (Vite, Preact, the template, the string catalogue, fixtures, CI with the contract test and the budget); the renderer (section 7) with its interface, sanitiser and tests; the article stylesheets against the renderer's output; the chat island (replacing the current chat widget); then the visual design. Both images built on every release.
 3. **Backend:**
-   - the content source interface (section 3.4): front matter with `python-frontmatter` and a pydantic model (section 6.3), the rendered HTML kept with the index;
+   - the content source (section 3.4): the object that serves pages, front matter with `python-frontmatter` and a pydantic model, and the command that checks a directory (section 6.3);
    - the renderer client (section 6.5); markdown2, Pygments and latex2mathml leave the backend;
    - a page handler that fills the template with the version 1.0 context;
    - content negotiation, `sitemap.xml` and `robots.txt`;
@@ -756,13 +776,13 @@ Content media move to object storage later.
    - the header policy (section 9.2);
    - forwarded headers trusted only from the proxy;
    - the health endpoints, `HEAD`, the URL rules answering `400`, and `WEBSITE_API_DOCS`;
-   - the content index rebuilt on git-sync revisions;
    - removal of the old templates, the locale files, the chat widget and the service URL variables.
 4. **Contents:**
    - the admonitions ported to `> [!TYPE] Title` (21 occurrences), and the two hand-written HTML admonitions (the DNS-01 article) to native ones, by a script; their types map to GitHub's five (hint to tip, attention to warning, danger and error to caution);
    - raw HTML replaced by author attributes where possible (images, links that open in a new tab), and styled blocks by layout blocks (`::: center`, `::: link-row`);
    - dollar amounts written `\$`;
-   - `type: blog` replaced by `type: BlogPosting`;
+   - front matter (section 6.3): `scope` removed; `type: BlogPosting` on articles and `type: WebPage` on every other page; on articles, a `description` and the `published` date, taken from the git history;
+   - the front matter check in the CI;
    - the page that documents the markdown syntax rewritten for the new renderer;
    - `short_title` on section pages, whose titles are long.
 5. **Deployment:** the unit described in section 3.2, renderer included, with its probes (section 3.8) and network policy, on a pre-production environment first.
@@ -770,8 +790,6 @@ Content media move to object storage later.
 
 ## 17. Open questions
 
-1. **Front matter:** are the proposed fields right? Should `published` be required for articles?
-2. **A site-wide default preview image:** which design?
-3. **Writer mode:** should the device remember the toggle per page (local storage)? The default is no.
-4. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
-5. **Drafts and `scope`:** will unpublished posts exist, and does `scope` stay? To be decided with the posts model.
+1. **A site-wide default preview image:** which design?
+2. **Writer mode:** should the device remember the toggle per page (local storage)? The default is no.
+3. **Language preference:** a reader who switches to French and then follows an unprefixed link is redirected by `Accept-Language` again. Accept this, or remember the choice in a cookie?
