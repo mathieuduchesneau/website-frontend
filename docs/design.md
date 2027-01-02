@@ -79,7 +79,7 @@ deployment unit "website"
 
 ### 3.3 Releases and rollouts
 
-Static file names are hashed, so a page always asks for the exact files of the build that produced it. Two situations can make a page ask for files its unit does not have:
+Static file names are hashed, so a page always asks for the exact files of the build that produced it. Three situations can make a page and what it asks for next disagree:
 
 - **During a rollout (version skew)**, the old and the new unit both serve traffic for a few seconds. A page from one release can request its files from a unit of the other release and receive `404`. A page opened before a release can also request a lazily loaded file after the old unit is gone. Draining and surge settings shorten the window but cannot close it: a rollout that adds the new unit before removing the old one has two healthy units by design.
 - **After a release**, a browser revalidating a cached page could keep it if the server answered `304 Not Modified` for unchanged markdown.
